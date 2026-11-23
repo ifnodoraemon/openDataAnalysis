@@ -21,12 +21,20 @@
     <div class="nav-center">
       <span class="status-dot" :class="connected ? 'online' : 'offline'"></span>
       <span class="status-text">{{ statusText }}</span>
+      <button
+        v-if="store.connectionState === 'disconnected'"
+        type="button"
+        class="reconnect-btn"
+        @click="manualReconnect"
+      >
+        重连
+      </button>
     </div>
     <div class="nav-right">
-      <button class="nav-btn" @click="clearAll" title="新建分析">
+      <button type="button" class="nav-btn" @click="clearAll" title="新建分析">
         ✨ 新建
       </button>
-      <button class="nav-btn" @click="logout">退出</button>
+      <button type="button" class="nav-btn" @click="logout">退出</button>
     </div>
   </nav>
 </template>
@@ -36,7 +44,7 @@ import { computed } from "vue";
 import { useAgentTransport } from "../../composables/useAgentTransport.js";
 import { useAgentStore } from "../../stores/agent.js";
 
-const { connected, createNewSession, logout, switchWorkspace } =
+const { connected, connect, createNewSession, logout, switchWorkspace } =
   useAgentTransport();
 const store = useAgentStore();
 const workspaceOptions = computed(() => store.workspaces || []);
@@ -53,6 +61,12 @@ const statusText = computed(() => {
       return "连接中...";
   }
 });
+
+function manualReconnect() {
+  connect().catch((err) => {
+    console.warn("手动重连失败：", err);
+  });
+}
 
 async function clearAll() {
   try {
@@ -157,5 +171,16 @@ async function handleWorkspaceChange(event) {
 .nav-btn:hover {
   background: var(--bg-card-hover);
   border-color: var(--primary-blue);
+}
+
+.reconnect-btn {
+  margin-left: 4px;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+  color: var(--primary-blue);
+  cursor: pointer;
 }
 </style>

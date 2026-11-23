@@ -610,3 +610,31 @@ func TestRenderReportHTMLUsesBlockTitleWhenContentLacksHeading(t *testing.T) {
 		t.Fatalf("expected renderer to use block.Title when content lacks a heading, got: %s", html)
 	}
 }
+
+func TestRenderReportHTMLPreservesMultiClassAndNeutralizesCustomCSSBreakout(t *testing.T) {
+	t.Parallel()
+
+	html := RenderReportHTML("回归测试", "AI", &ReportState{
+		Layout: ReportLayout{
+			BodyClass: "report-body theme-light bad!class",
+			CustomCSS: `.card{color:blue}</@importstyle><script>alert(1)</script>`,
+		},
+		Blocks: []ReportBlock{
+			{
+				ID:      "html-1",
+				Kind:    "html",
+				Content: `<div class="kpi-grid two-col">内容</div>`,
+			},
+		},
+	})
+
+	if !strings.Contains(html, `<body class="report-body theme-light">`) {
+		t.Fatalf("expected space-separated body classes to survive, got: %s", html)
+	}
+	if !strings.Contains(html, `<div class="kpi-grid two-col">内容</div>`) {
+		t.Fatalf("expected space-separated block classes to survive, got: %s", html)
+	}
+	if strings.Contains(html, "<script>alert(1)</script>") {
+		t.Fatalf("expected custom CSS </style breakout to be neutralized, got: %s", html)
+	}
+}

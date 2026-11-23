@@ -10,7 +10,7 @@
 
 ## 2. 观察工具优先于提示补丁
 
-模型表现不稳时，优先检查是否缺少事实观察面，而不是继续加系统提示。`state_session_sources_inspect`、`state_semantic_profile_inspect`、`state_report_inspect` 这类工具应返回事实，不替模型下判断。
+模型表现不稳时，优先检查是否缺少事实观察面，而不是继续加系统提示。`state_inspect`（`resource=sources` / `resource=report`）这类观察视图应返回事实，不替模型下判断。
 
 ## 3. 结构化状态是脚手架
 

@@ -2,11 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 	"github.com/ifnodoraemon/openDataAnalysis/metadata"
+	"github.com/ifnodoraemon/openDataAnalysis/repository"
 )
 
 func TestSemanticAssetRepositoryUpsertAndList(t *testing.T) {
@@ -63,6 +65,20 @@ func TestSemanticAssetRepositoryUpsertAndList(t *testing.T) {
 	}
 	if len(workspaceAssets) != 1 || workspaceAssets[0].AssetKey != "latency_definition" {
 		t.Fatalf("unexpected workspace assets: %#v", workspaceAssets)
+	}
+
+	byID, err := repo.GetByID(context.Background(), "sa_latency")
+	if err != nil || byID.ID != "sa_latency" {
+		t.Fatalf("GetByID failed: got=%#v err=%v", byID, err)
+	}
+	if err := repo.Delete(context.Background(), "ws_other", "sa_latency"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-workspace delete, got %v", err)
+	}
+	if err := repo.Delete(context.Background(), "ws_1", "sa_latency"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := repo.GetByID(context.Background(), "sa_latency"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
 

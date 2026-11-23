@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ifnodoraemon/openDataAnalysis/agent"
 	"github.com/ifnodoraemon/openDataAnalysis/config"
@@ -38,15 +39,21 @@ func TestNewSessionToleratesMissingGlobalConfig(t *testing.T) {
 	if sess.Engine == nil || sess.Registry == nil {
 		t.Fatalf("expected session runtime to initialize")
 	}
-	for _, toolName := range []string{
-		"state_session_sources_inspect",
-		"state_semantic_profile_inspect",
-		"state_governance_inspect",
-		"profile_patch_commit",
-	} {
-		if sess.Registry.HasTool(toolName) {
-			t.Fatalf("source capability %s must be absent when the source service is unavailable", toolName)
-		}
+	if sess.Registry.HasTool("profile_patch_commit") {
+		t.Fatal("the source-authorized action must be absent when the source service is unavailable")
+	}
+	// The unified observation tool is always advertised, but the source-backed
+	// views must report themselves as unavailable instead of pretending to work.
+	inspector, err := sess.Registry.Get("state_inspect")
+	if err != nil {
+		t.Fatalf("state_inspect must always be registered: %v", err)
+	}
+	result, err := inspector.Execute(json.RawMessage(`{"resource":"sources"}`))
+	if err != nil {
+		t.Fatalf("state_inspect sources view must return a structured failure: %v", err)
+	}
+	if !strings.Contains(result, "resource_unavailable") {
+		t.Fatalf("expected the sources view to be unavailable, got %s", result)
 	}
 }
 
@@ -352,4 +359,86 @@ func TestSessionWaitingRunRecovery(t *testing.T) {
 	if isWaiting || runID != "" {
 		t.Fatalf("expected no waiting run after consume, got waiting=%t, id=%s", isWaiting, runID)
 	}
+}
+
+func TestLoadReportSnapshotIncrementsMutationVersion(t *testing.T) {
+	t.Parallel()
+
+	sess := &Session{
+		ReportState: &tools.ReportState{},
+	}
+	snapshot := &domain.ReportSnapshot{
+		Title:  "Restored",
+		Author: "Analyst",
+		Blocks: []domain.ReportSnapshotBlock{
+			{ID: "b1", Kind: "markdown", Title: "Intro", Content: "Hello", Sources: json.RawMessage(`[]`)},
+		},
+	}
+	if err := sess.LoadReportSnapshot(snapshot); err != nil {
+		t.Fatalf("LoadReportSnapshot: %v", err)
+	}
+	if sess.ReportState.MutationVersion == 0 {
+		t.Fatal("expected LoadReportSnapshot to advance MutationVersion")
+	}
+}
+
+func TestSessionResetAndDestroyCloseReportViewAndCancelJobs(t *testing.T) {
+	t.Parallel()
+
+	sess, err := New("s_reset_destroy", "ws_1", "u_1", t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatalf("New session: %v", err)
+	}
+
+	coord := NewReportViewCoordinator(&fakeReportViewBuilder{}, "http://client/", time.Second)
+	sess.reportView = coord
+
+	// Submit a job and verify Reset cancels it and closes the previous ReportView.
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	jobReg := tools.NewRegistry()
+	jobReg.Register(&blockingSessionJobTool{name: "code_run_python", started: started, stopped: stopped})
+	sess.Jobs.SetRegistry(jobReg)
+
+	job, err := sess.Jobs.Submit(context.Background(), "code_run_python", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	<-started
+
+	if err := sess.Destroy(); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Destroy to cancel background job context")
+	}
+	st, err := sess.Jobs.Status(job.ID)
+	if err != nil || st.Status != agent.JobStatusCancelled {
+		t.Fatalf("expected cancelled job status after Destroy, got %#v (err=%v)", st, err)
+	}
+	if view := coord.ForRequest(); view != nil {
+		t.Fatal("expected Destroy to close ReportViewCoordinator")
+	}
+}
+
+type blockingSessionJobTool struct {
+	name    string
+	ctx     context.Context
+	started chan struct{}
+	stopped chan struct{}
+}
+
+func (t *blockingSessionJobTool) Name() string        { return t.name }
+func (t *blockingSessionJobTool) Description() string { return "blocking job tool" }
+func (t *blockingSessionJobTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+func (t *blockingSessionJobTool) SetExecutionContext(ctx context.Context) { t.ctx = ctx }
+func (t *blockingSessionJobTool) Execute(json.RawMessage) (string, error) {
+	close(t.started)
+	<-t.ctx.Done()
+	close(t.stopped)
+	return "", t.ctx.Err()
 }

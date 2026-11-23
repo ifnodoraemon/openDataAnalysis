@@ -39,6 +39,18 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
+
+	storedSession, err := sessionRepo.GetByID(r.Context(), sessionID)
+	if writeRepoLookupError(w, err, "会话不存在") {
+		return
+	}
+	if storedSession.UserID != identity.UserID || storedSession.WorkspaceID != identity.WorkspaceID {
+		http.Error(w, "无权访问此会话", http.StatusForbidden)
+		return
+	}
 
 	var req chatRequest
 	if err := decodeRequestJSON(r, &req); err != nil {
@@ -79,7 +91,7 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 
 	// The first user message names the session so history lists stay readable;
 	// best-effort only — a title failure must not block the chat itself.
-	if stored, lookupErr := sessionRepo.GetByID(r.Context(), sessionID); lookupErr == nil && strings.TrimSpace(stored.Title) == "" {
+	if strings.TrimSpace(storedSession.Title) == "" {
 		if title := buildSessionTitle(req.Content); title != "" {
 			if titleErr := sessionRepo.UpdateTitle(r.Context(), sessionID, title); titleErr != nil {
 				log.Printf("chat: auto title failed session_id=%s err=%v", sessionID, titleErr)
@@ -102,13 +114,37 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 			writeHandlerError(w, http.StatusBadRequest, "应用请求上下文失败", err)
 			return
 		}
-		if err := resumeWaitingRun(requestCtx, sess, identity, activeRunID, userMsg); err != nil {
+		if err := resumeWaitingRun(requestCtx, sess, identity, activeRunID, preparedUserMsg); err != nil {
 			writeHandlerError(w, http.StatusBadRequest, "恢复任务失败", err)
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"status": "resumed",
 			"run_id": activeRunID,
+		})
+		return
+	}
+
+	// A task is already running: this message is a supplement (correction,
+	// constraint, extra data) for that task, not a new one. It is queued and
+	// delivered at the engine's next iteration boundary, so the run keeps its
+	// progress instead of being restarted.
+	if _, running := sess.RunningRunID(); running {
+		queuedRunID, queueErr := sess.QueueUserMessageToActiveRun(preparedUserMsg.Content)
+		if queueErr != nil {
+			writeHandlerError(w, http.StatusConflict, "当前任务无法接收补充说明", queueErr)
+			return
+		}
+		event := agent.RuntimeEvent{Type: "user", Data: agent.UserMessage{Content: preparedUserMsg.Content}}
+		persisted, persistErr := saveEventToDB(requestCtx, sess.WorkspaceID, sess.ID, queuedRunID, event)
+		if persistErr != nil {
+			writeHandlerError(w, http.StatusInternalServerError, "保存补充说明失败", persistErr)
+			return
+		}
+		sendSessionEvent(sess.ID, queuedRunID, event, persistedMessageID(persisted))
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status": "queued",
+			"run_id": queuedRunID,
 		})
 		return
 	}
@@ -149,7 +185,7 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := saveEventToDB(requestCtx, sess.WorkspaceID, sess.ID, runID, agent.RuntimeEvent{
 		Type: "user",
-		Data: userMsg,
+		Data: preparedUserMsg,
 	}); err != nil {
 		sess.CancelRun(runID)
 		errMsg := "保存用户消息失败"
@@ -238,6 +274,9 @@ func CancelRunHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 
 	run, err := getRunWithPersistence(r.Context(), runID)
 	if writeRepoLookupError(w, err, "任务不存在") {
@@ -248,9 +287,39 @@ func CancelRunHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The hydration decision must be taken before GetOrCreate registers a live
+	// session: afterwards Peek reports an existing session and a question that
+	// predates a restart could never be adopted.
+	shouldHydrate, hydrateErr := shouldHydrateSessionFromPersistence(r.Context(), identity.WorkspaceID, identity.UserID, run.SessionID)
+	if hydrateErr != nil {
+		writeHandlerError(w, http.StatusInternalServerError, "检查会话状态失败", hydrateErr)
+		return
+	}
 	sess, _, err := sessionManager.GetOrCreate(r.Context(), run.SessionID, identity.WorkspaceID, identity.UserID)
 	if err != nil {
 		http.Error(w, "会话不存在", http.StatusNotFound)
+		return
+	}
+	// A run suspended on user input has no goroutine left to cancel. The generic
+	// path below would flip the in-memory status to "cancelling" and never
+	// finish the run, leaving it unanswerable. Finishing it means emitting the
+	// cancelled lifecycle event: that persists the message, updates the run
+	// status and clears the session's active-run slot.
+	if run.Status == domain.RunStatusWaitingUserInput && restoreWaitingRunForCancel(r.Context(), sess, runID, shouldHydrate) {
+		cancelCtx := detachedContext(r.Context())
+		dispatcher := newRuntimeEventDispatcher(cancelCtx, sess, identity, runID)
+		dispatcher.Emit(agent.RuntimeEvent{
+			Type: agent.EventRunCancelled,
+			Data: agent.ErrorData{Message: "用户放弃等待中的提问"},
+		})
+		if waitingRunID, stillWaiting := sess.GetWaitingRunID(); stillWaiting && waitingRunID == runID {
+			http.Error(w, "放弃提问失败", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "cancelled",
+			"run_id": runID,
+		})
 		return
 	}
 	if !sess.CancelRun(runID) {
@@ -262,6 +331,32 @@ func CancelRunHandler(w http.ResponseWriter, r *http.Request) {
 		"status": "cancelled",
 		"run_id": runID,
 	})
+}
+
+// restoreWaitingRunForCancel rebuilds the in-memory waiting mark before the
+// cancel path runs. A question asked before a restart exists only in the
+// persisted run status and event log, so without this the run would answer
+// "not running" and the user could never abandon it.
+// restoreWaitingRunForCancel rebuilds the in-memory waiting mark before the
+// cancel path runs. shouldHydrate is decided before the session is registered,
+// because Peek cannot distinguish a fresh session from a hydrated one.
+func restoreWaitingRunForCancel(ctx context.Context, sess *session.Session, runID string, shouldHydrate bool) bool {
+	if sess == nil {
+		return false
+	}
+	if waitingRunID, ok := sess.GetWaitingRunID(); ok && waitingRunID == runID {
+		return true
+	}
+	if !shouldHydrate {
+		return false
+	}
+	if err := hydrateSessionFromPersistence(ctx, sess); err != nil {
+		log.Printf("cancel: failed to hydrate session %s: %v", sess.ID, err)
+		return false
+	}
+	// Another run may hold the active slot; only adopt this run when the slot
+	// is free, matching RestoreWaitingRun's contract.
+	return sess.RestoreWaitingRun(runID)
 }
 
 type userInputResponseRequest struct {
@@ -284,6 +379,9 @@ func SubmitUserInputHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 
 	run, err := getRunWithPersistence(r.Context(), runID)
 	if writeRepoLookupError(w, err, "任务不存在") {
@@ -294,6 +392,11 @@ func SubmitUserInputHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	shouldHydrate, hydrateErr := shouldHydrateSessionFromPersistence(r.Context(), identity.WorkspaceID, identity.UserID, run.SessionID)
+	if hydrateErr != nil {
+		writeHandlerError(w, http.StatusInternalServerError, "检查会话状态失败", hydrateErr)
+		return
+	}
 	sess, _, err := sessionManager.GetOrCreate(r.Context(), run.SessionID, identity.WorkspaceID, identity.UserID)
 	if err != nil {
 		http.Error(w, "会话不存在", http.StatusNotFound)
@@ -302,13 +405,12 @@ func SubmitUserInputHandler(w http.ResponseWriter, r *http.Request) {
 
 	// This endpoint may be the first contact after a restart. The waiting mark
 	// and the model history live in memory, so both are restored from the
-	// persisted log before the answer is applied. Stale-run recovery marks runs
-	// failed, so it is deliberately not run here: the run being answered is
-	// exactly the one it would have killed.
-	if shouldHydrate, hydrateErr := shouldHydrateSessionFromPersistence(r.Context(), identity.WorkspaceID, identity.UserID, run.SessionID); hydrateErr != nil {
-		writeHandlerError(w, http.StatusInternalServerError, "检查会话状态失败", hydrateErr)
-		return
-	} else if shouldHydrate {
+	// persisted log before the answer is applied. The hydration decision is
+	// taken before GetOrCreate registers the session; afterwards Peek would
+	// report it as already present. Stale-run recovery marks runs failed, so it
+	// is deliberately not run here: the run being answered is exactly the one
+	// it would have killed.
+	if shouldHydrate {
 		if err := hydrateSessionFromPersistence(r.Context(), sess); err != nil {
 			writeHandlerError(w, http.StatusInternalServerError, "恢复会话状态失败", err)
 			return

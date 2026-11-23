@@ -10,6 +10,10 @@ import (
 )
 
 func requireWorkspaceMembership(w http.ResponseWriter, ctx context.Context, workspaceID, userID string) bool {
+	if workspaceRepo == nil {
+		http.Error(w, "工作区服务不可用", http.StatusInternalServerError)
+		return false
+	}
 	ok, err := workspaceRepo.IsMember(ctx, workspaceID, userID)
 	if err != nil {
 		log.Printf("workspace membership lookup failed workspace_id=%s user_id=%s err=%v", workspaceID, userID, err)

@@ -99,6 +99,7 @@ func TestReportLifecycleHookFailsRunOnFinalizeError(t *testing.T) {
 
 	var updatedStatus domain.RunStatus
 	var updatedMsg string
+	var emittedErrors []string
 	editEvents := make([]agent.EditStateUpdatedData, 0, 1)
 	scope := runtimeEventScope{
 		session:        sess,
@@ -106,6 +107,9 @@ func TestReportLifecycleHookFailsRunOnFinalizeError(t *testing.T) {
 		finalizeReport: func() error { return boom },
 		emitEditState: func(data agent.EditStateUpdatedData) {
 			editEvents = append(editEvents, data)
+		},
+		emitError: func(message string) {
+			emittedErrors = append(emittedErrors, message)
 		},
 		setRunStatus: func(status domain.RunStatus, msg *string) {
 			updatedStatus = status
@@ -131,6 +135,9 @@ func TestReportLifecycleHookFailsRunOnFinalizeError(t *testing.T) {
 	}
 	if len(editEvents) != 1 || editEvents[0].Active {
 		t.Fatalf("expected inactive edit-state event after finalize persistence failure, got %#v", editEvents)
+	}
+	if len(emittedErrors) != 1 || emittedErrors[0] != "保存最终报告失败" {
+		t.Fatalf("expected SSE error event on finalize failure, got %#v", emittedErrors)
 	}
 	if !strings.Contains(updatedMsg, "storage offline") {
 		t.Fatalf("expected error message to contain 'storage offline', got %q", updatedMsg)
@@ -373,5 +380,38 @@ func TestRuntimeEventDispatcherStillEmitsChildReportPreview(t *testing.T) {
 
 	if len(previewRuns) != 1 || previewRuns[0] != "child_run" {
 		t.Fatalf("expected child preview emission, got %v", previewRuns)
+	}
+}
+
+// A run suspended on user input has no goroutine left to cancel, so abandoning
+// it must go through the cancelled lifecycle event: that is what clears the
+// session's active-run slot and persists the terminal status. Without it the
+// run stays in "cancelling" forever and can no longer be answered.
+func TestRunLifecycleHookCancelsSuspendedRun(t *testing.T) {
+	t.Parallel()
+
+	sess := &session.Session{
+		ID:        "sess_1",
+		ActiveRun: &session.RunState{RunID: "run_1", Status: "waiting_user_input"},
+	}
+	var statuses []domain.RunStatus
+	scope := runtimeEventScope{
+		session: sess,
+		runID:   "run_1",
+		setRunStatus: func(status domain.RunStatus, _ *string) {
+			statuses = append(statuses, status)
+		},
+	}
+
+	runLifecycleHook(scope, agent.RuntimeEvent{
+		Type: agent.EventRunCancelled,
+		Data: agent.ErrorData{Message: "用户放弃等待中的提问"},
+	})
+
+	if sess.ActiveRun != nil {
+		t.Fatalf("expected the suspended run to be finished, got %#v", sess.ActiveRun)
+	}
+	if len(statuses) != 1 || statuses[0] != domain.RunStatusCancelled {
+		t.Fatalf("expected cancelled status persistence, got %#v", statuses)
 	}
 }

@@ -28,9 +28,7 @@ docker compose up -d --build
 
 浏览器访问 `http://localhost`；80 被占用时用 `ODA_HTTP_PORT=8090` 指定其他端口。
 
-栈内共六个服务：PostgreSQL、S3 兼容对象存储（RustFS）、一次性建桶容器、Go 服务端、
-nginx 后面的 Vue 前端，以及 Python 执行器与报告渲染执行器。服务端在 bucket 缺失时会
-直接启动失败，所以建桶是栈的一部分，而不是安装后的手工步骤。
+栈内共七个服务容器：PostgreSQL、S3 兼容对象存储（RustFS）、一次性建桶容器（`object-store-init`）、Go 服务端、nginx 后面的 Vue 前端、Python 执行器与报告渲染执行器。服务端在 bucket 缺失时会直接启动失败，所以建桶是栈的一部分，而不是安装后的手工步骤。
 
 对象存储从 MinIO 换成 RustFS：MinIO 的镜像已从 Docker Hub 撤下、无法再拉取，
 RustFS 使用同一套 S3 API。变量名仍沿用 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`，
@@ -61,7 +59,9 @@ docker compose down
 
 两者都是进程内 run 执行，分析工作库存放于 session 级 SQLite。
 
-生产部署必须显式设置 `DEPLOYMENT_MODE=production`。在该模式下，只要仍选择以下本地或单进程后端，服务会拒绝启动：
+> **注意：** 在当前单节点二进制中，`DEPLOYMENT_MODE=production` 仅作为 fail-closed 配置门禁，而非可直接运行的生产模式。由于当前仅实现了 `RUN_BACKEND=inprocess` 与 `ANALYSIS_STORE=session_sqlite`，单节点部署（包括使用 PostgreSQL 与 RustFS 的 `docker-compose.yml`）目前仅支持 `DEPLOYMENT_MODE=development` 模式。
+
+当显式设置 `DEPLOYMENT_MODE=production` 时，只要仍选择以下本地或单进程后端，服务会拒绝启动：
 
 - `METADATA_STORE=sqlite`
 - `STORAGE_PROVIDER=local`
@@ -98,29 +98,59 @@ MaaS 目标架构契约见 [`docs/maas-production-architecture.md`](docs/maas-pr
 | 类型 | 当前状态 |
 |---|---|
 | CSV | 流式批量导入，原样保留观测到的表头和单元格文本 |
-| Excel | 只接受恰好一个 worksheet 的工作簿，流式导入并原样保留表头和单元格文本 |
-| PostgreSQL / MySQL | 只读实时直连：查询直接在源库执行（只读事务 + 语句超时 + 200 行上限），不导入数据 |
-| Live upstream query | 暂不支持；后续应作为独立能力设计 |
+| Excel | 单 sheet `.xlsx` 工作簿直接流式导入；多 sheet 工作簿支持通过 `worksheet` 参数显式选择目标工作表（未指定时上传/导入返回 `ingest_status: "worksheet_selection_required"` 与可见 `worksheets` 列表，隐藏 sheet 会被排除；原样保留表头和单元格文本） |
+| PostgreSQL / MySQL | 只读实时直连：查询直接在源库执行（只读事务 + 语句超时 + 200 行上限）；默认拒绝私网（RFC1918/ULA/CGNAT）地址，如需访问内网库需通过 `SOURCE_ALLOWED_CIDRS` 显式配置精确 CIDR 白名单；loopback、link-local（含 `169.254.0.0/16` 与 `fe80::/10`）、未指定地址及多播地址始终拒绝 |
+| Live upstream query | 支持通过 `data_query_sql` 对白名单对象执行有界只读查询（200 行上限）；不做全表流式同步 |
 
-每次导入都会写入 snapshot-scoped 分析表。只有 schema 事实和 profile 状态均已持久化后，当前 binding 才会切换；替换导入失败时，旧快照仍然可读。持久化 profile 对导入快照做精确结构观察；`data_describe_table` 是否使用 bounded sample 由模型通过 `sample_rows` 显式指定，运行时不按规模替模型选择。
+每次导入都会写入 snapshot-scoped 分析表。只有 schema 事实和 profile 状态均已持久化后，当前 binding 才会切换；替换导入失败时，旧快照仍然可读。持久化 profile 对导入快照做精确结构观察；`data_inspect_schema`（`view=table`）是否使用 bounded sample 由模型通过 `sample_rows` 显式指定，运行时不按规模替模型选择。
 
 ## 主要 API
 
+健康检查、监控、认证与初始化：
+
+- `GET /api/health`
+- `GET /metrics`（`METRICS_EXPOSE=true` 时暴露）
 - `POST /api/auth/login`
+- `POST /api/auth/register`
+- `POST /api/auth/logout`
 - `POST /api/auth/switch-workspace`
 - `GET /api/bootstrap`
+
+会话、运行、SSE 与报告：
+
+- `POST /api/sessions`
 - `GET /api/sessions`
+- `GET /api/sessions/{sessionID}`
+- `PUT /api/sessions/{sessionID}`
+- `DELETE /api/sessions/{sessionID}`
+- `POST /api/sessions/{sessionID}/chat`
 - `GET /api/runs`
+- `GET /api/runs/{runID}`
+- `POST /api/runs/{runID}/cancel`
+- `POST /api/runs/{runID}/input`
+- `GET /api/runs/{runID}/report`
+- `POST /api/sessions/{sessionID}/report/view`
+- `POST /api/report-exports/docx`
+- `GET /api/sse?session_id=...`
+
+文件、上传、语义画像与数据源：
+
 - `POST /api/upload?session_id=...`
+- `GET /api/files/{fileID}`
 - `GET /api/sessions/{sessionID}/sources`
+- `DELETE /api/sessions/{sessionID}/sources/{sourceID}`
+- `GET /api/semantic-profiles/{profileID}`
+- `POST /api/semantic-profiles/{profileID}/confirm`
+- `GET /api/data-source-types`
 - `POST /api/data-sources`
 - `GET /api/data-sources`
+- `PUT /api/data-sources/{sourceID}`
+- `DELETE /api/data-sources/{sourceID}`
 - `POST /api/data-sources/{sourceID}/test`
 - `GET /api/data-sources/{sourceID}/catalog`
 - `POST /api/data-sources/{sourceID}/import`
-- `GET /api/sse?session_id=...`
 
-Agent observation tools 还包括 `state_governance_inspect`，用于读取当前 session 的通用数据治理事实，不触发固定 workflow。
+Agent observation tools 统一为 `state_inspect`，其 `resource=governance` 视图用于读取当前 session 的通用数据治理事实，不触发固定 workflow。
 
 创建 connector-backed SQL source 使用公开 `config` 加加密 `credential`：
 
@@ -140,7 +170,7 @@ Agent observation tools 还包括 `state_governance_inspect`，用于读取当�
 }
 ```
 
-除 `/api/auth/login` 和 `/api/health` 外，API 默认需要 token。
+除 `/api/auth/login`、`/api/auth/register`、`/api/auth/logout`、`/api/health`（以及非生产模式下未配置 `METRICS_AUTH_TOKEN` 时的 `/metrics`）外，其余接口默认需要认证。
 
 ## 开发检查
 

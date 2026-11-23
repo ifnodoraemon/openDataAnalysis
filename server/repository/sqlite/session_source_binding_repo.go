@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SessionSourceBindingRepository struct{ db *sql.DB }
+type SessionSourceBindingRepository struct{ db DBTX }
 
-func NewSessionSourceBindingRepository(db *sql.DB) *SessionSourceBindingRepository {
+func NewSessionSourceBindingRepository(db DBTX) *SessionSourceBindingRepository {
 	return &SessionSourceBindingRepository{db: db}
 }
 

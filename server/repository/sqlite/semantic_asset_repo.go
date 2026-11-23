@@ -5,11 +5,12 @@ import (
 	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
+	"github.com/ifnodoraemon/openDataAnalysis/repository"
 )
 
-type SemanticAssetRepository struct{ db *sql.DB }
+type SemanticAssetRepository struct{ db DBTX }
 
-func NewSemanticAssetRepository(db *sql.DB) *SemanticAssetRepository {
+func NewSemanticAssetRepository(db DBTX) *SemanticAssetRepository {
 	return &SemanticAssetRepository{db: db}
 }
 
@@ -74,4 +75,37 @@ func scanSemanticAssets(rows *sql.Rows) ([]domain.SemanticAsset, error) {
 		results = append(results, asset)
 	}
 	return results, rows.Err()
+}
+
+func (r *SemanticAssetRepository) GetByID(ctx context.Context, assetID string) (*domain.SemanticAsset, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT id, workspace_id, source_id, schema_signature, asset_kind, asset_key, asset_value_json,
+		       created_from_profile_id, created_from_confirmation_id, created_by, created_at, updated_at
+		FROM semantic_assets
+		WHERE id = ?`, assetID)
+	var asset domain.SemanticAsset
+	var kind string
+	if err := row.Scan(
+		&asset.ID, &asset.WorkspaceID, &asset.SourceID, &asset.SchemaSignature, &kind, &asset.AssetKey, &asset.AssetValueJSON,
+		&asset.CreatedFromProfileID, &asset.CreatedFromConfirmationID, &asset.CreatedBy, &asset.CreatedAt, &asset.UpdatedAt,
+	); err != nil {
+		return nil, normalizeLookupError(err)
+	}
+	asset.AssetKind = domain.SemanticAssetKind(kind)
+	return &asset, nil
+}
+
+func (r *SemanticAssetRepository) Delete(ctx context.Context, workspaceID, assetID string) error {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM semantic_assets WHERE id = ? AND workspace_id = ?`, assetID, workspaceID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return repository.ErrNotFound
+	}
+	return nil
 }

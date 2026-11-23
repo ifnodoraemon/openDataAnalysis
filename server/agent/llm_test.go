@@ -404,3 +404,111 @@ func TestBuildAnthropicMessagesKeepsUserRuntimeContextInUserStream(t *testing.T)
 		t.Fatalf("unexpected task content block: %#v", msgs[0].Content[2])
 	}
 }
+
+func TestConvertResponsesResponseKeepsMessageFragmentsWithOutputText(t *testing.T) {
+	t.Parallel()
+
+	client := &LLMClient{}
+	resp := client.convertResponsesResponse(&responsesAPIResponse{
+		OutputText: "part1",
+		Output: []responsesOutputItem{
+			{
+				Type: "message",
+				Content: []responsesOutputContent{
+					{Type: "output_text", Text: "part1"},
+					{Type: "output_text", Text: "part2"},
+				},
+			},
+		},
+	})
+	if got := resp.Choices[0].Message.Content; got != "part1part2" {
+		t.Fatalf("expected all message fragments without dropping or duplicating, got %q", got)
+	}
+}
+
+func TestConvertAnthropicResponseSkipsThinkingBlocksAndHandlesMaxTokens(t *testing.T) {
+	t.Parallel()
+
+	client := &LLMClient{}
+	text := "final answer"
+	resp, err := client.convertAnthropicResponse(&anthropic.MessagesResponse{
+		Content: []anthropic.MessageContent{
+			{Type: "thinking"},
+			{Type: "redacted_thinking"},
+			anthropic.NewTextMessageContent(text),
+		},
+		StopReason: "max_tokens",
+	})
+	if err != nil {
+		t.Fatalf("expected thinking blocks and max_tokens to be handled cleanly, got %v", err)
+	}
+	if resp.Choices[0].Message.Content != "final answer" {
+		t.Fatalf("expected text content, got %q", resp.Choices[0].Message.Content)
+	}
+	if resp.Choices[0].FinishReason != LLMFinishReasonStop {
+		t.Fatalf("expected stop finish reason, got %s", resp.Choices[0].FinishReason)
+	}
+}
+
+func TestChatAnthropicGuardsNilClient(t *testing.T) {
+	previous := config.Cfg
+	config.Cfg = &config.Config{LLMMaxTokens: 16384}
+	t.Cleanup(func() { config.Cfg = previous })
+
+	client := &LLMClient{provider: "anthropic", model: "claude-sonnet"}
+	_, err := client.chatAnthropic(context.Background(), &PromptBundle{Policy: "p", Task: "t"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "Anthropic client is not initialized") {
+		t.Fatalf("expected nil client guard error, got %v", err)
+	}
+}
+
+func TestBuildGoogleRequestSkipsEmptyModelTurnsWrapsNonJSONAndMergesUsers(t *testing.T) {
+	t.Parallel()
+
+	bundle := &PromptBundle{
+		Policy: "system",
+		RuntimeContext: []RuntimeContextBlock{
+			{Name: "rc", Role: "user", Content: "runtime fact"},
+		},
+		History: []ConversationItem{
+			{Role: LLMRoleUser, Content: "first user turn"},
+			{Role: LLMRoleAssistant, Content: "   "}, // empty parts model turn -> skipped
+			{
+				Role: LLMRoleAssistant,
+				ToolCalls: []LLMToolCall{{
+					ID:       "call_1",
+					Type:     LLMToolTypeFunction,
+					Function: LLMFunctionCall{Name: "data_query_sql", Arguments: `{}`},
+				}},
+			},
+			{Role: LLMRoleTool, ToolCallID: "call_1", ToolCallName: "data_query_sql", Content: "plain text result"},
+			{Role: LLMRoleUser, Content: "follow-up"},
+		},
+		Task: "final task",
+	}
+
+	req, err := buildGoogleRequest("gemini-2.5-pro", bundle, nil)
+	if err != nil {
+		t.Fatalf("buildGoogleRequest: %v", err)
+	}
+	// Expected sequence:
+	// 0: user (merged RuntimeContext + "first user turn")
+	// 1: model (functionCall call_1; empty assistant turn was skipped)
+	// 2: user (merged functionResponse + "follow-up" + "final task")
+	if len(req.Contents) != 3 {
+		t.Fatalf("expected 3 merged contents, got %d: %#v", len(req.Contents), req.Contents)
+	}
+	if req.Contents[0].Role != "user" || len(req.Contents[0].Parts) != 2 {
+		t.Fatalf("expected merged initial user turns, got %#v", req.Contents[0])
+	}
+	if req.Contents[1].Role != "model" || len(req.Contents[1].Parts) != 1 || req.Contents[1].Parts[0].FunctionCall == nil {
+		t.Fatalf("expected single model functionCall turn, got %#v", req.Contents[1])
+	}
+	if req.Contents[2].Role != "user" || len(req.Contents[2].Parts) != 3 {
+		t.Fatalf("expected merged tool response + follow-up + task, got %#v", req.Contents[2])
+	}
+	fr := req.Contents[2].Parts[0].FunctionResponse
+	if fr == nil || fr.Response["result"] != "plain text result" {
+		t.Fatalf("expected non-JSON tool result wrapped as {\"result\": ...}, got %#v", fr)
+	}
+}

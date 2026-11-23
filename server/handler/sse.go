@@ -120,6 +120,9 @@ func SSEHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "需要登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	sess, err := sessionRepo.GetByID(r.Context(), sessionID)
 	if writeRepoLookupError(w, err, "会话不存在") {
 		return

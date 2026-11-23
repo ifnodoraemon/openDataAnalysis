@@ -1,9 +1,21 @@
 <template>
   <div v-if="open" class="modal-overlay" @click.self="$emit('close')">
-    <div class="modal-card">
+    <div
+      class="modal-card"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ws-modal-title"
+    >
       <div class="modal-header">
-        <h2>⚙️ 工作区与团队配置</h2>
-        <button class="close-btn" @click="$emit('close')">✕</button>
+        <h2 id="ws-modal-title">⚙️ 工作区信息（只读）</h2>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="关闭工作区信息"
+          @click="$emit('close')"
+        >
+          ✕
+        </button>
       </div>
 
       <div class="modal-body">
@@ -21,57 +33,89 @@
               <span class="value code">{{ workspace?.id || "-" }}</span>
             </div>
             <div class="info-item">
-              <span class="label">团队角色与权限</span>
-              <span class="value badge-role">{{ userRole }}</span>
+              <span class="label">当前用户</span>
+              <span class="value">{{
+                user?.name || user?.email || "未知用户"
+              }}</span>
             </div>
             <div class="info-item">
-              <span class="label">接口限流配额</span>
-              <span class="value">120 次/分钟</span>
+              <span class="label">当前角色</span>
+              <span class="value badge-role">{{ userRole }}</span>
             </div>
           </div>
         </div>
 
-        <div class="members-section">
-          <h3>成员列表与权限</h3>
-          <div class="member-list">
-            <div class="member-item">
-              <div class="member-avatar">{{ userInitial }}</div>
-              <div class="member-info">
-                <span class="name">{{ user?.name || user?.email }}</span>
-                <span class="email">{{ user?.email }}</span>
-              </div>
-              <span class="role-tag owner">所有者</span>
+        <div v-if="workspaces.length > 0" class="workspaces-section">
+          <h3>可访问工作区 ({{ workspaces.length }})</h3>
+          <div class="workspace-list">
+            <div
+              v-for="ws in workspaces"
+              :key="ws.id"
+              class="workspace-item"
+              :class="{ current: ws.id === workspace?.id }"
+            >
+              <span class="ws-name">{{ ws.name || ws.id }}</span>
+              <span class="ws-id code">{{ ws.id }}</span>
             </div>
           </div>
         </div>
+
+        <p class="readonly-note">
+          当前界面仅展示服务端返回的当前登录账号与工作区只读信息；成员权限与限流配额由服务端策略控制。
+        </p>
       </div>
 
       <div class="modal-footer">
-        <button class="btn-primary" @click="$emit('close')">关闭</button>
+        <button type="button" class="btn-primary" @click="$emit('close')">
+          关闭
+        </button>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed } from "vue";
+import { computed, onBeforeUnmount, watch } from "vue";
 import { useAgentStore } from "../../stores/agent";
 
-defineProps({
+const props = defineProps({
   open: { type: Boolean, default: false },
 });
-defineEmits(["close"]);
+const emit = defineEmits(["close"]);
 
 const store = useAgentStore();
 const workspace = computed(() => store.workspace);
+const workspaces = computed(() => store.workspaces || []);
 const user = computed(() => store.user);
 
-const userInitial = computed(() => {
-  const name = user.value?.name || user.value?.email || "用户";
-  return name.charAt(0).toUpperCase();
+const userRole = computed(() => {
+  const role = user.value?.role || workspace.value?.role;
+  if (role === "owner") return "所有者";
+  if (role === "admin") return "管理员";
+  if (role) return role;
+  return "已授权成员（只读）";
 });
 
-const userRole = computed(() => "工作空间所有者");
+function handleKeydown(event) {
+  if (event.key === "Escape" && props.open) {
+    emit("close");
+  }
+}
+
+watch(
+  () => props.open,
+  (open) => {
+    if (open) {
+      window.addEventListener("keydown", handleKeydown);
+    } else {
+      window.removeEventListener("keydown", handleKeydown);
+    }
+  },
+);
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+});
 </script>
 
 <style scoped>
@@ -95,7 +139,7 @@ const userRole = computed(() => "工作空间所有者");
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.15);
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
 }
 
 .modal-header {
@@ -105,10 +149,9 @@ const userRole = computed(() => "工作空间所有者");
 }
 
 .modal-header h2 {
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   font-weight: 600;
   color: var(--text-main);
-
   display: flex;
   align-items: center;
   gap: 8px;
@@ -125,15 +168,14 @@ const userRole = computed(() => "工作空间所有者");
 .modal-body {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .info-section h3,
-.members-section h3 {
-  font-size: 0.85rem;
+.workspaces-section h3 {
+  font-size: 0.82rem;
   color: var(--text-muted);
   margin-bottom: 10px;
-  text-transform: uppercase;
   letter-spacing: 0.04em;
 }
 
@@ -173,66 +215,43 @@ const userRole = computed(() => "工作空间所有者");
   font-weight: 600;
 }
 
-.member-list {
+.workspace-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 160px;
+  overflow-y: auto;
 }
 
-.member-item {
+.workspace-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
+  justify-content: space-between;
+  padding: 8px 12px;
   background: var(--bg-app);
-  border-radius: 10px;
   border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-size: 0.84rem;
 }
 
-.member-avatar {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: linear-gradient(
-    135deg,
-    var(--primary-blue),
-    var(--accent-purple)
-  );
-  color: white;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 600;
-  font-size: 0.85rem;
+.workspace-item.current {
+  border-color: var(--primary-blue);
+  background: rgba(37, 99, 235, 0.06);
 }
 
-.member-info {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-}
-
-.member-info .name {
-  font-size: 0.85rem;
+.ws-name {
   font-weight: 500;
   color: var(--text-main);
 }
 
-.member-info .email {
-  font-size: 0.75rem;
+.ws-id {
   color: var(--text-muted);
 }
 
-.role-tag {
-  font-size: 0.75rem;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-weight: 600;
-}
-
-.role-tag.owner {
-  background: rgba(37, 99, 235, 0.12);
-  color: var(--primary-blue);
+.readonly-note {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  line-height: 1.5;
 }
 
 .modal-footer {

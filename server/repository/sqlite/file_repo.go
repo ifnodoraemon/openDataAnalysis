@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type FileRepository struct{ db *sql.DB }
+type FileRepository struct{ db DBTX }
 
-func NewFileRepository(db *sql.DB) *FileRepository { return &FileRepository{db: db} }
+func NewFileRepository(db DBTX) *FileRepository { return &FileRepository{db: db} }
 func (r *FileRepository) Create(ctx context.Context, file *domain.File) error {
 	_, err := r.db.ExecContext(ctx, `INSERT INTO files (id, workspace_id, uploaded_by, display_name, purpose, content_type, size_bytes, storage_provider, bucket, storage_key, checksum, status, visibility, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		file.ID, file.WorkspaceID, file.UploadedBy, file.DisplayName, string(file.Purpose), file.ContentType, file.SizeBytes, file.StorageProvider, file.Bucket, file.StorageKey, file.Checksum, string(file.Status), string(file.Visibility), file.CreatedAt, file.UpdatedAt, file.DeletedAt)

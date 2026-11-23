@@ -19,37 +19,18 @@ type sessionDeletionPlan struct {
 	storageKeys   []string
 }
 
+type sessionDeletionQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func deleteSessionResources(ctx context.Context, session domain.Session) error {
 	if metadataStore == nil || metadataStore.DB == nil {
 		return fmt.Errorf("metadata store is not initialized")
 	}
 
-	plan, err := buildSessionDeletionPlan(ctx, metadataStore.DB, session.ID)
-	if err != nil {
-		return err
-	}
-
 	if sessionManager != nil {
 		if err := sessionManager.Stop(session.ID, session.WorkspaceID, session.UserID); err != nil {
 			return err
-		}
-	}
-	if len(plan.storageKeys) > 0 {
-		if fileService == nil || fileService.Storage == nil {
-			return fmt.Errorf("object storage is not initialized for session deletion")
-		}
-		var storageErrors error
-		for _, key := range plan.storageKeys {
-			if strings.TrimSpace(key) == "" || strings.TrimSpace(key) != key {
-				storageErrors = errors.Join(storageErrors, fmt.Errorf("stored object key must be a non-empty exact value"))
-				continue
-			}
-			if err := fileService.Storage.Delete(ctx, key); err != nil {
-				storageErrors = errors.Join(storageErrors, fmt.Errorf("delete session storage object %s: %w", key, err))
-			}
-		}
-		if storageErrors != nil {
-			return storageErrors
 		}
 	}
 
@@ -62,6 +43,11 @@ func deleteSessionResources(ctx context.Context, session domain.Session) error {
 			log.Printf("rollback session deletion session_id=%s: %v", session.ID, rollbackErr)
 		}
 	}()
+
+	plan, err := buildSessionDeletionPlan(ctx, tx, session.ID)
+	if err != nil {
+		return err
+	}
 
 	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM run_messages WHERE session_id = ?`), session.ID); err != nil {
 		return err
@@ -86,10 +72,13 @@ func deleteSessionResources(ctx context.Context, session domain.Session) error {
 	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM semantic_profiles WHERE session_id = ?`), session.ID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM session_source_bindings WHERE session_id = ?`), session.ID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM source_snapshots WHERE session_id = ?`), session.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM session_source_bindings WHERE session_id = ?`), session.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, rebindSessionDeletionQuery(`DELETE FROM data_sources WHERE session_id = ?`), session.ID); err != nil {
 		return err
 	}
 	if len(plan.sourceFileIDs) > 0 {
@@ -112,10 +101,26 @@ func deleteSessionResources(ctx context.Context, session domain.Session) error {
 		}
 	}
 
+	if len(plan.storageKeys) > 0 {
+		if fileService == nil || fileService.Storage == nil {
+			log.Printf("delete session storage skipped session_id=%s err=object storage is not initialized", session.ID)
+		} else {
+			for _, key := range plan.storageKeys {
+				if strings.TrimSpace(key) == "" || strings.TrimSpace(key) != key {
+					log.Printf("delete session storage skipped invalid key session_id=%s key=%q", session.ID, key)
+					continue
+				}
+				if err := fileService.Storage.Delete(ctx, key); err != nil {
+					log.Printf("delete session storage object failed session_id=%s key=%s err=%v", session.ID, key, err)
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
-func buildSessionDeletionPlan(ctx context.Context, db *sql.DB, sessionID string) (sessionDeletionPlan, error) {
+func buildSessionDeletionPlan(ctx context.Context, db sessionDeletionQueryer, sessionID string) (sessionDeletionPlan, error) {
 	sourceFileIDs, err := queryStrings(ctx, db, `
 		SELECT DISTINCT sf1.file_id
 		FROM session_files sf1
@@ -190,7 +195,7 @@ func rebindSessionDeletionQuery(query string) string {
 	return sb.String()
 }
 
-func queryStrings(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+func queryStrings(ctx context.Context, db sessionDeletionQueryer, query string, args ...any) ([]string, error) {
 	rows, err := db.QueryContext(ctx, rebindSessionDeletionQuery(query), args...)
 	if err != nil {
 		return nil, err

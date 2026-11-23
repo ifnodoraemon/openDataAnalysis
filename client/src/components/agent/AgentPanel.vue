@@ -42,7 +42,7 @@
         </div>
 
         <div class="quick-cards-grid">
-          <div class="frame-card">
+          <div class="frame-card" @click="fillInput('说明想回答的问题或要交付的结果')">
             <div class="card-icon blue">📊</div>
             <div class="card-content">
               <span class="card-label">目标</span>
@@ -50,7 +50,7 @@
             </div>
           </div>
 
-          <div class="frame-card">
+          <div class="frame-card" @click="fillInput('指出相关数据、业务背景和已知定义')">
             <div class="card-icon purple">🧠</div>
             <div class="card-content">
               <span class="card-label">上下文</span>
@@ -58,7 +58,7 @@
             </div>
           </div>
 
-          <div class="frame-card">
+          <div class="frame-card" @click="fillInput('补充口径、范围、时间、格式或不可更改项')">
             <div class="card-icon orange">🔍</div>
             <div class="card-content">
               <span class="card-label">约束</span>
@@ -68,7 +68,7 @@
             </div>
           </div>
 
-          <div class="frame-card">
+          <div class="frame-card" @click="fillInput('说明什么证据和交付物才算完成')">
             <div class="card-icon green">📈</div>
             <div class="card-content">
               <span class="card-label">完成标准</span>
@@ -101,7 +101,7 @@
               </div>
               <div
                 class="msg-content markdown-body"
-                v-html="renderMarkdown(msg.content)"
+                v-html="renderMarkdown(msg.displayContent || msg.content)"
               ></div>
             </div>
           </template>
@@ -216,7 +216,31 @@
             </div>
           </template>
 
-          <span class="msg-timestamp">{{ msg.timestamp }}</span>
+          <!-- Cancelled -->
+          <template v-else-if="msg.type === 'cancelled'">
+            <div class="msg-avatar cancelled-avatar">🚫</div>
+            <div class="msg-body">
+              <div class="msg-header">
+                <span class="msg-sender cancelled-title">分析已取消</span>
+              </div>
+              <div class="msg-content cancelled-text">
+                {{ msg.content || "本次分析已被用户取消。" }}
+              </div>
+            </div>
+          </template>
+
+          <div class="msg-meta-right">
+            <button
+              v-if="copyableText(msg)"
+              type="button"
+              class="msg-copy-btn"
+              :title="copiedMessageId === msg.id ? '已复制' : '复制内容'"
+              @click="copyMessage(msg)"
+            >
+              {{ copiedMessageId === msg.id ? "✓ 已复制" : "复制" }}
+            </button>
+            <span class="msg-timestamp">{{ msg.timestamp }}</span>
+          </div>
         </div>
       </TransitionGroup>
 
@@ -237,6 +261,7 @@
 import { computed, ref, watch, nextTick } from "vue";
 import { marked } from "marked";
 import hljs from "highlight.js/lib/core";
+import "highlight.js/styles/github.min.css";
 import bash from "highlight.js/lib/languages/bash";
 import go from "highlight.js/lib/languages/go";
 import javascript from "highlight.js/lib/languages/javascript";
@@ -247,6 +272,7 @@ import sql from "highlight.js/lib/languages/sql";
 import xml from "highlight.js/lib/languages/xml";
 import { useAgentStore } from "../../stores/agent.js";
 import { sanitizeMarkdownHTML } from "../../utils/sanitize.js";
+import { inputSuggestion } from "./inputSuggestion.js";
 import RunTree from "./RunTree.vue";
 import SubgoalTree from "./SubgoalTree.vue";
 import UserRequestInput from "./UserRequestInput.vue";
@@ -254,8 +280,19 @@ import WorkingMemoryPanel from "./WorkingMemoryPanel.vue";
 
 const store = useAgentStore();
 
+const RENDERABLE_MESSAGE_TYPES = new Set([
+  "user",
+  "assistant_status",
+  "tool_call",
+  "user_request_input",
+  "tool_result",
+  "complete",
+  "error",
+  "cancelled",
+]);
+
 const messages = computed(() =>
-  store.messages.filter((msg) => msg.type !== "child_run_tokens"),
+  store.messages.filter((msg) => RENDERABLE_MESSAGE_TYPES.has(msg?.type)),
 );
 const isRunning = computed(() => store.isRunning);
 const selectedRunId = computed(() => store.selectedRunId);
@@ -263,6 +300,48 @@ const activeRunId = computed(() => store.activeRunId);
 const selectedRun = computed(() => store.getRun(selectedRunId.value));
 const activeRun = computed(() => store.getRun(activeRunId.value));
 const messagesEl = ref(null);
+const copiedMessageId = ref("");
+
+async function writeClipboard(text) {
+  const value = String(text || "");
+  if (!value) return false;
+  if (navigator?.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return true;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = value;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand?.("copy");
+  textarea.remove();
+  return Boolean(ok);
+}
+
+function copyableText(msg) {
+  if (!msg) return "";
+  if (msg.type === "tool_call") return formatJSON(msg.arguments || msg.content);
+  if (msg.type === "tool_result") return msg.result || toolResultSummary(msg) || "";
+  if (msg.type === "user_request_input") return getUserRequestQuestion(msg);
+  return msg.displayContent || msg.content || "";
+}
+
+async function copyMessage(msg) {
+  const text = copyableText(msg);
+  if (!text) return;
+  try {
+    await writeClipboard(text);
+    copiedMessageId.value = msg.id;
+    setTimeout(() => {
+      if (copiedMessageId.value === msg.id) copiedMessageId.value = "";
+    }, 1800);
+  } catch (err) {
+    console.warn("复制失败：", err);
+  }
+}
 
 hljs.registerLanguage("bash", bash);
 hljs.registerLanguage("go", go);
@@ -300,10 +379,39 @@ function renderMarkdown(content) {
 function highlightCodeBlocks() {
   if (!messagesEl.value) return;
   messagesEl.value.querySelectorAll("pre code").forEach((block) => {
-    if (block.dataset.highlighted === "yes") return;
-    hljs.highlightElement(block);
+    if (block.dataset.highlighted !== "yes") {
+      hljs.highlightElement(block);
+    }
+    const pre = block.parentElement;
+    if (pre && pre.tagName === "PRE" && !pre.querySelector(".code-copy-btn")) {
+      pre.style.position = "relative";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "code-copy-btn";
+      btn.textContent = "复制";
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          await writeClipboard(block.textContent || "");
+          btn.textContent = "已复制";
+          setTimeout(() => {
+            btn.textContent = "复制";
+          }, 1500);
+        } catch {
+          btn.textContent = "失败";
+        }
+      });
+      pre.appendChild(btn);
+    }
   });
 }
+
+watch(
+  () => store.sessionId,
+  (nextId) => {
+    if (!nextId) markdownCache.clear();
+  },
+);
 
 watch(
   () => messages.value,
@@ -356,6 +464,10 @@ function toolResultSummary(msg) {
 
 function editContextLabel(editContext) {
   return editContext.blockLabel || editContext.blockId || "选区";
+}
+
+function fillInput(text) {
+  inputSuggestion.value = text;
 }
 </script>
 
@@ -611,12 +723,73 @@ function editContextLabel(editContext) {
   word-break: break-all;
 }
 
-.msg-timestamp {
+.msg-meta-right {
   position: absolute;
-  top: 14px;
+  top: 12px;
   right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.msg-timestamp {
   font-size: 0.68rem;
   color: var(--text-muted);
+}
+
+.msg-copy-btn {
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-sub);
+  font-size: 0.68rem;
+  padding: 1px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.message:hover .msg-copy-btn,
+.message:focus-within .msg-copy-btn,
+.msg-copy-btn:focus-visible {
+  opacity: 1;
+}
+
+:deep(.markdown-body pre) {
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 8px 0;
+  overflow-x: auto;
+  position: relative;
+}
+
+:deep(.markdown-body pre code) {
+  font-family: "SF Mono", "Fira Code", monospace;
+  font-size: 0.8rem;
+  background: transparent;
+  padding: 0;
+}
+
+:deep(.code-copy-btn) {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-sub);
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+:deep(.code-copy-btn:hover) {
+  opacity: 1;
+  border-color: var(--primary-blue);
+  color: var(--primary-blue);
 }
 
 .msg-user {
@@ -652,5 +825,24 @@ function editContextLabel(editContext) {
 }
 .dot-flashing .dot:nth-child(3) {
   animation-delay: 0.4s;
+}
+
+.cancelled-avatar {
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.cancelled-title {
+  color: var(--accent-rose);
+}
+
+.cancelled-text {
+  color: var(--text-sub);
+  font-style: italic;
+  font-size: 0.85rem;
+}
+
+.msg-cancelled {
+  background: rgba(239, 68, 68, 0.03);
+  border-color: rgba(239, 68, 68, 0.15);
 }
 </style>

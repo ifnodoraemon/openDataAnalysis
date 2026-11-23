@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type RunRepository struct{ db *sql.DB }
+type RunRepository struct{ db DBTX }
 
-func NewRunRepository(db *sql.DB) *RunRepository { return &RunRepository{db: db} }
+func NewRunRepository(db DBTX) *RunRepository { return &RunRepository{db: db} }
 func (r *RunRepository) Create(ctx context.Context, run *domain.AnalysisRun) error {
 	_, err := r.db.ExecContext(ctx, `INSERT INTO analysis_runs (id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID, run.SessionID, run.WorkspaceID, run.UserID, run.ParentRunID, string(run.RunKind), run.DelegateRole, run.GoalID, string(run.Status), run.InputMessage, run.Summary, run.ErrorMessage, run.ReportFileID, run.StartedAt, run.FinishedAt, run.CreatedAt, run.UpdatedAt)
@@ -53,7 +53,7 @@ func (r *RunRepository) ListBySession(ctx context.Context, sessionID string, lim
 	if limit == 0 {
 		limit = 20
 	}
-	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = ? AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC`
+	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = ? AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC, id DESC`
 	var (
 		rows *sql.Rows
 		err  error
@@ -104,6 +104,64 @@ func (r *RunRepository) ListBySession(ctx context.Context, sessionID string, lim
 		runs = append(runs, run)
 	}
 	return runs, rows.Err()
+}
+
+func (r *RunRepository) ListBySessionPaged(ctx context.Context, sessionID string, limit, offset int) ([]domain.AnalysisRun, bool, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = ? AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	rows, err := r.db.QueryContext(ctx, query, sessionID, limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	runs := make([]domain.AnalysisRun, 0, limit)
+	for rows.Next() {
+		var run domain.AnalysisRun
+		var status, runKind string
+		var parentRunID, errMsg, reportID, goalID sql.NullString
+		var startedAt, finishedAt sql.NullTime
+		if err := rows.Scan(&run.ID, &run.SessionID, &run.WorkspaceID, &run.UserID, &parentRunID, &runKind, &run.DelegateRole, &goalID, &status, &run.InputMessage, &run.Summary, &errMsg, &reportID, &startedAt, &finishedAt, &run.CreatedAt, &run.UpdatedAt); err != nil {
+			return nil, false, err
+		}
+		if parentRunID.Valid {
+			run.ParentRunID = &parentRunID.String
+		}
+		if goalID.Valid {
+			run.GoalID = &goalID.String
+		}
+		run.RunKind = domain.RunKind(runKind)
+		run.Status = domain.RunStatus(status)
+		if errMsg.Valid {
+			run.ErrorMessage = &errMsg.String
+		}
+		if reportID.Valid {
+			run.ReportFileID = &reportID.String
+		}
+		if startedAt.Valid {
+			run.StartedAt = &startedAt.Time
+		}
+		if finishedAt.Valid {
+			run.FinishedAt = &finishedAt.Time
+		}
+		runs = append(runs, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(runs) > limit
+	if hasMore {
+		runs = runs[:limit]
+	}
+	return runs, hasMore, nil
 }
 
 func (r *RunRepository) ListByParent(ctx context.Context, parentRunID string) ([]domain.AnalysisRun, error) {

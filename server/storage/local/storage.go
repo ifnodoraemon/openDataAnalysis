@@ -32,12 +32,16 @@ func New(rootDir, baseURL string) *Storage {
 }
 
 func (s *Storage) resolvePath(key string) (string, error) {
+	if strings.TrimSpace(key) == "" {
+		return "", fmt.Errorf("empty storage key")
+	}
 	cleanKey := filepath.Clean(filepath.FromSlash(key))
-	if strings.Contains(cleanKey, "..") {
-		return "", fmt.Errorf("illegal storage path (contains ..): %s", key)
+	if cleanKey == "." || cleanKey == ".." || filepath.IsAbs(cleanKey) || strings.Contains(cleanKey, "..") {
+		return "", fmt.Errorf("illegal storage path: %s", key)
 	}
 	fullPath := filepath.Join(s.rootDir, cleanKey)
-	if !strings.HasPrefix(fullPath, s.rootDir) {
+	rel, err := filepath.Rel(s.rootDir, fullPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path traversal detected: %s", key)
 	}
 	return fullPath, nil
@@ -48,21 +52,39 @@ func (s *Storage) Put(ctx context.Context, req storage.PutObjectRequest) (*stora
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	dir := filepath.Dir(fullPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create object directory: %w", err)
 	}
 
-	f, err := os.Create(fullPath)
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create object: %w", err)
+		return nil, fmt.Errorf("failed to create temporary object: %w", err)
 	}
-	defer f.Close()
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(f, hasher), req.Body)
+	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), req.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write object: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		return nil, fmt.Errorf("failed to sync object: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temporary object: %w", err)
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		return nil, fmt.Errorf("failed to commit object: %w", err)
+	}
+	committed = true
 
 	return &storage.StoredObject{
 		Provider:    "local",
@@ -88,10 +110,18 @@ func (s *Storage) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 func (s *Storage) Delete(ctx context.Context, key string) error {
 	fullPath, err := s.resolvePath(key)
 	if err != nil {
-		return err // 对于非法路径，直接返回错误或视为不出错
+		return err
 	}
 	if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete object: %w", err)
+	}
+	dir := filepath.Dir(fullPath)
+	rootPrefix := s.rootDir + string(filepath.Separator)
+	for dir != s.rootDir && strings.HasPrefix(dir, rootPrefix) {
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+		dir = filepath.Dir(dir)
 	}
 	return nil
 }

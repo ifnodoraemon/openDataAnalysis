@@ -434,3 +434,87 @@ func TestRebuildHistoryPrunesOversizedToolResults(t *testing.T) {
 		t.Fatalf("expected the rebuilt tool result to be pruned like the live history, got %q", items[2].Content)
 	}
 }
+
+func TestRebuildHistoryPreservesPinnedConstraintsOnTrimCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	pinnedDigest := formatDigestWithConstraints("", []string{"不要查 A 表"})
+	encoded, err := json.Marshal(HistoryCompactedData{
+		Summary:       pinnedDigest,
+		ShadowedItems: 2,
+		PinnedItems:   1,
+		Method:        HistoryCompactionMethodTrim,
+	})
+	if err != nil {
+		t.Fatalf("marshal checkpoint: %v", err)
+	}
+
+	log := (&messageLog{}).
+		add("r1", "user", "不要查 A 表").
+		add("r1", EventRunCompleted, "第一轮答案").
+		add("r1", "user", "中间追问").
+		add("r1", EventRunCompleted, "中间答案").
+		add("r1", EventHistoryCompacted, string(encoded))
+
+	items, omitted, summary, err := RebuildHistoryFromMessages(log.messages)
+	if err != nil {
+		t.Fatalf("RebuildHistoryFromMessages: %v", err)
+	}
+	if omitted != 0 {
+		t.Fatalf("expected omitted=0 when constraint digest survives trim, got %d", omitted)
+	}
+	if !strings.Contains(summary, "不要查 A 表") {
+		t.Fatalf("expected pinned constraint digest to survive rebuild, got %q", summary)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected pinned + surviving tail items, got %d: %#v", len(items), items)
+	}
+}
+
+func TestRebuildHistoryOrdersSameTimestampByIDAndSkipsCorruptEvents(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Unix(1700000000, 0)
+	callID := "call_1"
+	msgs := []domain.RunMessage{
+		// Deliberately out of ID order with identical timestamp.
+		{ID: "m3", RunID: "r1", Type: EventToolResult, Name: "data_query_sql", ToolCallID: &callID, Content: `{"ok":true}`, CreatedAt: ts},
+		{ID: "m1", RunID: "r1", Type: "user", Content: "查一下", CreatedAt: ts},
+		{ID: "m2", RunID: "r1", Type: EventToolCall, Name: "data_query_sql", ToolCallID: &callID, Content: `{}`, CreatedAt: ts},
+		{ID: "m4", RunID: "r1", Type: EventHistoryCompacted, Content: `{corrupt-json`, CreatedAt: ts},
+		{ID: "m5", RunID: "r1", Type: EventSystemFeedback, Content: `{corrupt-json`, CreatedAt: ts},
+	}
+
+	items, _, _, err := RebuildHistoryFromMessages(msgs)
+	if err != nil {
+		t.Fatalf("expected corrupt events to be skipped rather than failing rebuild: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 valid items, got %d: %#v", len(items), items)
+	}
+	if items[0].Role != LLMRoleUser || items[1].Role != LLMRoleAssistant || items[2].Role != LLMRoleTool {
+		t.Fatalf("expected same-timestamp messages ordered by ID: %#v", items)
+	}
+}
+
+func TestRepairToolPairingRejectsMismatchedToolCallID(t *testing.T) {
+	t.Parallel()
+
+	items := []ConversationItem{
+		{
+			Role: LLMRoleAssistant,
+			ToolCalls: []LLMToolCall{
+				{ID: "call_expected", Type: LLMToolTypeFunction, Function: LLMFunctionCall{Name: "data_query_sql"}},
+			},
+		},
+		{Role: LLMRoleTool, ToolCallID: "call_stranger", ToolCallName: "data_query_sql", Content: `{"ok":true}`},
+	}
+
+	repaired := repairToolPairing(items, "")
+	if len(repaired) != 2 {
+		t.Fatalf("expected assistant + synthesized unknown result (dropping stranger), got %#v", repaired)
+	}
+	if repaired[1].ToolCallID != "call_expected" || !strings.Contains(repaired[1].Content, "tool_outcome_unknown") {
+		t.Fatalf("expected missing call_expected to be synthesized, got %#v", repaired[1])
+	}
+}

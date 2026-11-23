@@ -47,8 +47,14 @@ type Config struct {
 	// failures), but a model that keeps making different无效 calls will spend
 	// until it finishes — set a limit when runs are unattended.
 	MaxMainLoopIterations int
-	LLMDebug              bool
-	LLMDebugDir           string
+	// RunBudgetSeconds is the deployment's wall-clock budget for one run. When
+	// positive, the runtime reports the remaining budget to the model as a
+	// runtime fact so it can decide when to wrap up and deliver. The runtime
+	// does not kill the run at the boundary; the caller's own timeout owns that.
+	// Zero means no budget is reported.
+	RunBudgetSeconds int
+	LLMDebug         bool
+	LLMDebugDir      string
 
 	// 服务配置
 	ServerPort          string
@@ -79,6 +85,7 @@ type Config struct {
 	AuthSecret                 string
 	AuthCookieSecure           bool
 	TrustedProxyCIDRs          []*net.IPNet
+	SourceAllowedCIDRs         []*net.IPNet
 	DatasourceCredentialSecret string
 	DefaultUserID              string
 	DefaultUserEmail           string
@@ -141,12 +148,13 @@ func Load() {
 		LLMReasoningEffort:         getEnv("LLM_REASONING_EFFORT", ""),
 		LLMTextVerbosity:           getEnv("LLM_TEXT_VERBOSITY", ""),
 		LLMMaxTokens:               getEnvInt("LLM_MAX_TOKENS", 0),
-		LLMHTTPTimeoutSec:          getEnvInt("LLM_HTTP_TIMEOUT_SECONDS", 240),
-		LLMRetryBudgetSec:          getEnvInt("LLM_RETRY_BUDGET_SECONDS", 360),
+		LLMHTTPTimeoutSec:          getEnvInt("LLM_HTTP_TIMEOUT_SECONDS", 120),
+		LLMRetryBudgetSec:          getEnvInt("LLM_RETRY_BUDGET_SECONDS", 150),
 		LLMContextWindowTokens:     getEnvInt("LLM_CONTEXT_WINDOW_TOKENS", 128000),
 		ToolCallTimeoutSeconds:     getEnvInt("TOOL_CALL_TIMEOUT_SECONDS", 300),
 		MaxMainLoopIterations:      getEnvInt("MAX_MAIN_LOOP_ITERATIONS", 0),
 		MaxRepeatedToolFailures:    getEnvInt("MAX_REPEATED_TOOL_FAILURES", 3),
+		RunBudgetSeconds:           getEnvInt("RUN_BUDGET_SECONDS", 0),
 		LLMDebug:                   getEnvBool("LLM_DEBUG", false),
 		LLMDebugDir:                getEnv("LLM_DEBUG_DIR", "./data/llm-debug"),
 		ServerPort:                 getEnv("SERVER_PORT", "8080"),
@@ -171,6 +179,7 @@ func Load() {
 		AuthSecret:                 getEnv("AUTH_SECRET", ""),
 		AuthCookieSecure:           getEnvBool("AUTH_COOKIE_SECURE", true),
 		TrustedProxyCIDRs:          parseTrustedProxyCIDRs(getEnvList("TRUSTED_PROXY_CIDRS", nil)),
+		SourceAllowedCIDRs:         parseCIDRList("SOURCE_ALLOWED_CIDRS", getEnv("SOURCE_ALLOWED_CIDRS", "")),
 		DatasourceCredentialSecret: getEnv("DATASOURCE_CREDENTIAL_SECRET", ""),
 		DefaultUserID:              getEnv("DEFAULT_USER_ID", ""),
 		DefaultUserEmail:           getEnv("DEFAULT_USER_EMAIL", ""),
@@ -303,6 +312,9 @@ func (c *Config) ValidateProductionReadiness() error {
 	if c.MaxMainLoopIterations < 0 {
 		return fmt.Errorf("MAX_MAIN_LOOP_ITERATIONS must not be negative")
 	}
+	if c.RunBudgetSeconds < 0 {
+		return fmt.Errorf("RUN_BUDGET_SECONDS must not be negative")
+	}
 	if c.MaxRepeatedToolFailures < 0 {
 		return fmt.Errorf("MAX_REPEATED_TOOL_FAILURES must not be negative")
 	}
@@ -428,6 +440,25 @@ func parseTrustedProxyCIDRs(values []string) []*net.IPNet {
 		_, parsed, err := net.ParseCIDR(value)
 		if err != nil {
 			panic(fmt.Sprintf("TRUSTED_PROXY_CIDRS entry %q is not a valid CIDR", value))
+		}
+		cidrs = append(cidrs, parsed)
+	}
+	return cidrs
+}
+
+func parseCIDRList(envKey, raw string) []*net.IPNet {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	cidrs := make([]*net.IPNet, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || strings.TrimSpace(part) != part {
+			panic(fmt.Sprintf("%s entries must be non-empty exact values", envKey))
+		}
+		_, parsed, err := net.ParseCIDR(part)
+		if err != nil {
+			panic(fmt.Sprintf("%s entry %q is not a valid CIDR", envKey, part))
 		}
 		cidrs = append(cidrs, parsed)
 	}

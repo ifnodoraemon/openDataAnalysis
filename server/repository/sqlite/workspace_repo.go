@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type WorkspaceRepository struct{ db *sql.DB }
+type WorkspaceRepository struct{ db DBTX }
 
-func NewWorkspaceRepository(db *sql.DB) *WorkspaceRepository { return &WorkspaceRepository{db: db} }
+func NewWorkspaceRepository(db DBTX) *WorkspaceRepository { return &WorkspaceRepository{db: db} }
 func (r *WorkspaceRepository) GetByID(ctx context.Context, workspaceID string) (*domain.Workspace, error) {
 	row := r.db.QueryRowContext(ctx, `SELECT id, name, slug, owner_user_id, status, created_at, updated_at FROM workspaces WHERE id = ?`, workspaceID)
 	var workspace domain.Workspace

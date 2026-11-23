@@ -13,17 +13,13 @@ func TestEnsureRequiredConfigRejectsPaddedValues(t *testing.T) {
 	config.Cfg.AuthSecret = " 8f3995c9dbd14f1eb1cf8d3f9a296e11"
 	t.Cleanup(func() { config.Cfg = prev })
 
-	defer func() {
-		recovered := recover()
-		if recovered == nil {
-			t.Fatal("expected padded config panic")
-		}
-		if !strings.Contains(recovered.(string), "AUTH_SECRET") {
-			t.Fatalf("unexpected panic: %v", recovered)
-		}
-	}()
-
-	ensureRequiredConfig()
+	err := ensureRequiredConfig()
+	if err == nil {
+		t.Fatal("expected padded config error")
+	}
+	if !strings.Contains(err.Error(), "AUTH_SECRET") {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func TestEnsureRequiredConfigAllowsRandomLookingValues(t *testing.T) {
@@ -31,7 +27,9 @@ func TestEnsureRequiredConfigAllowsRandomLookingValues(t *testing.T) {
 	config.Cfg = validRequiredConfig()
 	t.Cleanup(func() { config.Cfg = prev })
 
-	ensureRequiredConfig()
+	if err := ensureRequiredConfig(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func validRequiredConfig() *config.Config {

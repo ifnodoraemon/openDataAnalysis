@@ -118,3 +118,45 @@ func TestDebugWriterWithoutConfigIsDisabled(t *testing.T) {
 		t.Fatalf("expected disabled debug writer to skip blob, got %s", path)
 	}
 }
+
+func TestDebugWriterSanitizesPathTraversalAndBoundsMaps(t *testing.T) {
+	previousCfg := config.Cfg
+	debugDir := t.TempDir()
+	config.Cfg = &config.Config{
+		LLMDebug:    true,
+		LLMDebugDir: debugDir,
+	}
+	t.Cleanup(func() {
+		config.Cfg = previousCfg
+	})
+
+	writer := &debugWriter{
+		traceSpanSequence: make(map[string]int),
+		traceMetaReady:    make(map[string]bool),
+		spanMetaReady:     make(map[string]bool),
+	}
+
+	span := writer.StartSpan(TraceMetadata{
+		TraceID: "../../etc/passwd",
+		RunID:   "r_1",
+	}, "llm", "../evil_tool", "../../parent", "../../call_1")
+	if strings.Contains(span.TraceID, "..") || strings.Contains(span.TraceID, "/") {
+		t.Fatalf("expected trace id to be sanitized against path traversal, got %q", span.TraceID)
+	}
+	blobPath := writer.WriteBlob(span, "../../escape.txt", []byte("hi"))
+	rel, err := filepath.Rel(debugDir, blobPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		t.Fatalf("blob escaped debug dir %q: %q (err=%v)", debugDir, blobPath, err)
+	}
+
+	for i := 0; i < maxDebugTraceEntries+25; i++ {
+		s := writer.StartSpan(TraceMetadata{TraceID: strings.ReplaceAll("trace_"+itoa(i), " ", "")}, "llm", "openai", "", "")
+		writer.WriteEvent(s, "evt", nil)
+	}
+	if len(writer.traceSpanSequence) > maxDebugTraceEntries {
+		t.Fatalf("expected traceSpanSequence to be bounded at %d, got %d", maxDebugTraceEntries, len(writer.traceSpanSequence))
+	}
+	if len(writer.traceMetaReady) > maxDebugTraceEntries {
+		t.Fatalf("expected traceMetaReady to be bounded at %d, got %d", maxDebugTraceEntries, len(writer.traceMetaReady))
+	}
+}

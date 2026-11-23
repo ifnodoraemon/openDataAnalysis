@@ -7,15 +7,6 @@ import (
 	"time"
 )
 
-func init() {
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		return &InspectTimeContextTool{
-			SessionSourcesProvider: ctx.SessionSourcesProvider,
-			Now:                    ctx.Now,
-		}
-	})
-}
-
 type InspectTimeContextTool struct {
 	SessionSourcesProvider SessionSourcesProvider
 	Now                    func() time.Time
@@ -24,28 +15,15 @@ type InspectTimeContextTool struct {
 
 func (t *InspectTimeContextTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
 
-func (t *InspectTimeContextTool) Name() string { return "state_time_context_inspect" }
-func (t *InspectTimeContextTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-
-func (t *InspectTimeContextTool) Description() string {
-	return "Read current wall-clock facts and operational import timestamps for current session sources. It does not infer time columns, data periods, grains, or field meanings."
-}
-
-func (t *InspectTimeContextTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
-}
-
 func (t *InspectTimeContextTool) Execute(args json.RawMessage) (string, error) {
 	if err := ValidateNoArgs(args); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
+		return toolFailure("state_time_context_inspect", "invalid_parameters", fmt.Sprintf("failed to parse parameters: %v", err), nil), nil
 	}
 	if t.parentCtx == nil {
-		return "", fmt.Errorf("tool execution context is not initialized")
+		return toolFailure("state_time_context_inspect", "missing_execution_context", "tool execution context is not initialized", nil), nil
 	}
 	if t.Now == nil {
-		return "", fmt.Errorf("wall-clock provider is not initialized")
+		return toolFailure("state_time_context_inspect", "provider_not_initialized", "wall-clock provider is not initialized", nil), nil
 	}
 	now := t.Now()
 	current := now

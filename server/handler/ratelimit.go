@@ -13,6 +13,8 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/config"
 )
 
+const defaultMaxRateLimiterKeys = 10000
+
 type clientLimiter struct {
 	limiter  *rate.Limiter
 	lastSeen time.Time
@@ -23,47 +25,120 @@ type RateLimiterMap struct {
 	limiters map[string]*clientLimiter
 	rate     rate.Limit
 	burst    int
+	ttl      time.Duration
+	maxKeys  int
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
+var (
+	registeredLimitersMu sync.Mutex
+	registeredLimiters   []*RateLimiterMap
+)
+
 func NewRateLimiterMap(r rate.Limit, burst int) *RateLimiterMap {
+	return NewRateLimiterMapWithOptions(r, burst, 10*time.Minute, defaultMaxRateLimiterKeys)
+}
+
+func NewRateLimiterMapWithOptions(r rate.Limit, burst int, ttl time.Duration, maxKeys int) *RateLimiterMap {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if maxKeys <= 0 {
+		maxKeys = defaultMaxRateLimiterKeys
+	}
 	m := &RateLimiterMap{
 		limiters: make(map[string]*clientLimiter),
 		rate:     r,
 		burst:    burst,
+		ttl:      ttl,
+		maxKeys:  maxKeys,
+		stop:     make(chan struct{}),
 	}
-	go m.cleanupLoop(10 * time.Minute)
+	registeredLimitersMu.Lock()
+	registeredLimiters = append(registeredLimiters, m)
+	registeredLimitersMu.Unlock()
+	go m.cleanupLoop(ttl)
 	return m
+}
+
+func StopRateLimiters() {
+	registeredLimitersMu.Lock()
+	limiters := append([]*RateLimiterMap(nil), registeredLimiters...)
+	registeredLimitersMu.Unlock()
+	for _, m := range limiters {
+		m.Stop()
+	}
+}
+
+func (m *RateLimiterMap) Stop() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.stop)
+	})
 }
 
 func (m *RateLimiterMap) getLimiter(key string) *rate.Limiter {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := time.Now()
 	item, exists := m.limiters[key]
 	if !exists {
+		if m.maxKeys > 0 && len(m.limiters) >= m.maxKeys {
+			cutoff := now.Add(-m.ttl)
+			for k, v := range m.limiters {
+				if v.lastSeen.Before(cutoff) {
+					delete(m.limiters, k)
+				}
+			}
+			for len(m.limiters) >= m.maxKeys {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, v := range m.limiters {
+					if first || v.lastSeen.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.lastSeen
+						first = false
+					}
+				}
+				if first {
+					break
+				}
+				delete(m.limiters, oldestKey)
+			}
+		}
 		limiter := rate.NewLimiter(m.rate, m.burst)
 		m.limiters[key] = &clientLimiter{
 			limiter:  limiter,
-			lastSeen: time.Now(),
+			lastSeen: now,
 		}
 		return limiter
 	}
-	item.lastSeen = time.Now()
+	item.lastSeen = now
 	return item.limiter
 }
 
 func (m *RateLimiterMap) cleanupLoop(ttl time.Duration) {
 	ticker := time.NewTicker(ttl)
 	defer ticker.Stop()
-	for range ticker.C {
-		m.mu.Lock()
-		cutoff := time.Now().Add(-ttl)
-		for key, item := range m.limiters {
-			if item.lastSeen.Before(cutoff) {
-				delete(m.limiters, key)
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+			m.mu.Lock()
+			cutoff := time.Now().Add(-ttl)
+			for key, item := range m.limiters {
+				if item.lastSeen.Before(cutoff) {
+					delete(m.limiters, key)
+				}
 			}
+			m.mu.Unlock()
 		}
-		m.mu.Unlock()
 	}
 }
 

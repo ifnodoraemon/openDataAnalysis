@@ -49,6 +49,9 @@ func TestBlockContentHashesTrackPixelAffectingChanges(t *testing.T) {
 		{"block content", func(s *ReportState) { s.Blocks[0].Content = "改过的文本 {{chart:c1}}" }},
 		{"chart option", func(s *ReportState) { s.Charts[0].Option = json.RawMessage(`{"series":[]}`) }},
 		{"layout css", func(s *ReportState) { s.Layout.CustomCSS = ".a{color:blue}" }},
+		{"layout body class", func(s *ReportState) { s.Layout.BodyClass = "compact" }},
+		{"final title", func(s *ReportState) { s.FinalTitle = "新报告标题" }},
+		{"final author", func(s *ReportState) { s.FinalAuthor = "新作者" }},
 		{"block title", func(s *ReportState) { s.Blocks[0].Title = "新标题" }},
 	}
 	for _, tc := range cases {

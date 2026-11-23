@@ -155,6 +155,7 @@ func (r *MessageRepository) ListRecentByRun(ctx context.Context, runID string, l
 		SELECT id, run_id, session_id, workspace_id, type, name, tool_call_id, content, success, duration, created_at
 		FROM run_messages
 		WHERE run_id = ?
+		  AND type IN ('assistant_status', 'tool_call', 'tool_result', 'run_completed', 'run_cancelled', 'user_request_input', 'error')
 		ORDER BY created_at DESC
 		LIMIT ?
 	`, runID, limit)

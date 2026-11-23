@@ -46,7 +46,41 @@ const (
 	// markup. It is logged so a rebuilt history reproduces the same
 	// conversation instead of silently dropping the turn.
 	EventSystemFeedback = "system_feedback"
+	// EventLLMRequestStarted marks one request issued to the model provider.
+	// It is operational telemetry, not conversation: it lets an operator
+	// attribute run duration to model latency instead of inferring it from the
+	// gap between two tool events.
+	EventLLMRequestStarted = "llm_request_started"
+	// EventLLMRequestFinished reports the outcome and wall-clock duration of one
+	// provider attempt. Retries produce one event per attempt, so a run that
+	// spent its budget on a stalled provider is visible without guessing.
+	EventLLMRequestFinished = "llm_request_finished"
 )
+
+// LLMRequestStartedData identifies one provider request. CallID correlates the
+// started event with every finished event of the same request's retries.
+type LLMRequestStartedData struct {
+	CallID   string `json:"call_id"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
+// LLMRequestFinishedData is one attempt's outcome. Attempt is 1-based, so a
+// request that was retried twice produces Attempt values 1, 2 and 3.
+type LLMRequestFinishedData struct {
+	CallID           string `json:"call_id"`
+	Attempt          int    `json:"attempt"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	DurationMS       int64  `json:"duration_ms"`
+	Status           string `json:"status"` // ok | error
+	ErrorCode        string `json:"error_code,omitempty"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	TotalTokens      int    `json:"total_tokens"`
+	ContentChars     int    `json:"content_chars"`
+	ToolCalls        int    `json:"tool_calls"`
+}
 
 // SystemFeedbackData is one corrective turn the runtime wrote into the model
 // conversation. It is model-facing text, not a user statement.

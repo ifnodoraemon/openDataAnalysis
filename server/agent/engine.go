@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"regexp"
 	"strings"
 	"sync"
@@ -45,6 +46,13 @@ type Engine struct {
 	// longer in history. It is delivered as a runtime-context fact rather than a
 	// fake user turn, so history stays a pure record of what was said.
 	historySummary string
+	// queuedUserInputs holds mid-run supplements. They are appended to history
+	// at the next iteration boundary instead of starting a second run.
+	queuedUserInputs []string
+	// pinnedConstraints keeps explicit user constraints verbatim across
+	// compaction. A model-written digest can silently drop a "don't do X"
+	// constraint; these are appended deterministically so it cannot.
+	pinnedConstraints []string
 	// jobs is the session's background job manager. Finished jobs are reported
 	// to the model as runtime facts so they need not be polled for.
 	jobs *JobManager
@@ -80,6 +88,7 @@ type ConfirmationReceipt struct {
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 	ConsumedAt   *time.Time
+	committing   bool
 }
 
 const (
@@ -107,11 +116,102 @@ type userResponseTool interface {
 	AcceptsUserResponse() bool
 }
 
+func emitLLMObservation(emit func(RuntimeEvent), obs LLMRequestObservation) {
+	if emit == nil {
+		return
+	}
+	if obs.Attempt == 1 {
+		emit(RuntimeEvent{Type: EventLLMRequestStarted, Data: LLMRequestStartedData{
+			CallID:   obs.CallID,
+			Provider: obs.Provider,
+			Model:    obs.Model,
+		}})
+	}
+	finished := LLMRequestFinishedData{
+		CallID:           obs.CallID,
+		Attempt:          obs.Attempt,
+		Provider:         obs.Provider,
+		Model:            obs.Model,
+		DurationMS:       obs.Duration.Milliseconds(),
+		Status:           "ok",
+		PromptTokens:     obs.Usage.PromptTokens,
+		CompletionTokens: obs.Usage.CompletionTokens,
+		TotalTokens:      obs.Usage.TotalTokens,
+		ContentChars:     obs.ContentChars,
+		ToolCalls:        obs.ToolCalls,
+	}
+	if obs.Err != nil {
+		finished.Status = "error"
+		finished.ErrorCode, _ = llmErrorClassification(obs.Err)
+	}
+	emit(RuntimeEvent{Type: EventLLMRequestFinished, Data: finished})
+}
+
 func emitEngineError(emit func(RuntimeEvent), code, message string, err error) {
 	if err != nil {
 		log.Printf("engine failure code=%s err=%v", code, err)
 	}
 	emit(RuntimeEvent{Type: EventError, Data: ErrorData{Message: message, Code: code}})
+}
+
+// isTimeoutError reports whether a failure is a deadline or transport timeout
+// rather than a definite negative answer. The distinction matters in two
+// places: an availability probe that timed out proves nothing about the tool,
+// and a model call that timed out is a different fact than a rejected request.
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// llmErrorClassification maps a provider failure to the structured code and
+// user-facing message the runtime reports. A timed-out call is not the same
+// fact as a rejected one, so it gets its own code.
+func llmErrorClassification(err error) (code, message string) {
+	if err == nil {
+		return "llm_request_failed", "模型服务调用失败"
+	}
+	if isTimeoutError(err) {
+		return "llm_timeout", "模型服务调用超时"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "llm_cancelled", "模型服务调用已取消"
+	}
+	return "llm_request_failed", "模型服务调用失败"
+}
+
+// runBudgetFact reports the deployment's wall-clock budget for the current run.
+// It is a fact, not advice: the model decides what to do with a small remaining
+// budget. An unset budget (0) reports nothing at all.
+func runBudgetFact(startedAt time.Time) (RuntimeContextBlock, bool) {
+	budget := 0
+	if config.Cfg != nil {
+		budget = config.Cfg.RunBudgetSeconds
+	}
+	if budget <= 0 {
+		return RuntimeContextBlock{}, false
+	}
+	elapsed := int(time.Since(startedAt).Seconds())
+	remaining := budget - elapsed
+	if remaining < 0 {
+		remaining = 0
+	}
+	payload, err := json.Marshal(map[string]interface{}{
+		"budget_seconds":        budget,
+		"elapsed_seconds":       elapsed,
+		"remaining_seconds":     remaining,
+		"exhausted":             remaining == 0,
+		"context_window_tokens": contextWindowTokens(),
+	})
+	if err != nil {
+		return RuntimeContextBlock{}, false
+	}
+	return RuntimeContextBlock{Name: "run_budget", Role: LLMRoleUser, Content: string(payload)}, true
 }
 
 // isRetryableToolError only retries failures that expose a typed transient
@@ -256,28 +356,32 @@ func toolIsIdempotent(registry *tools.Registry, toolName string) bool {
 //
 // Delegated children are bounded by maxWorkerIterations and their internal
 // history is never rebuilt from the session log, so they trim rather than
-// summarize and write no compaction checkpoint.
+// summarize and write no compaction checkpoint. The opening task instruction
+// is pinned so long delegated runs never lose their original goal.
 //
 // omitted is the running total of items already dropped from this child's
 // history; the returned value is the updated total. The window fact is
 // replaced rather than appended so a long delegated run does not accumulate
 // duplicate runtime-context blocks.
 func compactWorkerBundle(bundle *PromptBundle, promptTokens int, omitted int) int {
-	if len(bundle.History) <= 1 {
+	if bundle == nil || len(bundle.History) <= 1 {
 		return omitted
 	}
 	if promptTokens <= 0 || promptTokens <= contextCompactTriggerTokens() {
 		return omitted
 	}
 
-	recentStart := len(bundle.History) - recentContextWindow
-	if recentStart <= 0 {
+	pinned := pinnedHistoryItems(bundle.History)
+	if len(bundle.History) <= recentContextWindow+pinned {
 		return omitted
 	}
 
-	recentStart = adjustCompactionBoundary(bundle.History, recentStart)
+	recentStart := adjustCompactionBoundary(bundle.History, len(bundle.History)-recentContextWindow)
+	if recentStart <= pinned {
+		return omitted
+	}
 
-	omitted += recentStart
+	omitted += recentStart - pinned
 	retained := bundle.RuntimeContext[:0]
 	for _, block := range bundle.RuntimeContext {
 		if block.Name != "history_window" {
@@ -285,9 +389,11 @@ func compactWorkerBundle(bundle *PromptBundle, promptTokens int, omitted int) in
 		}
 	}
 	bundle.RuntimeContext = append(retained, RuntimeContextBlock{
-		Name: "history_window", Role: "user", Content: fmt.Sprintf(`{"omitted_message_count":%d}`, omitted),
+		Name: "history_window", Role: LLMRoleUser, Content: fmt.Sprintf(`{"omitted_message_count":%d}`, omitted),
 	})
-	bundle.History = bundle.History[recentStart:]
+	head := append([]ConversationItem(nil), bundle.History[:pinned]...)
+	tail := append([]ConversationItem(nil), bundle.History[recentStart:]...)
+	bundle.History = append(head, tail...)
 	return omitted
 }
 
@@ -386,6 +492,42 @@ func (e *Engine) runTokens() (int, int) {
 	return e.promptTokens, e.completionTokens
 }
 
+const maxQueuedUserInputs = 8
+
+// QueueUserMessage records a user supplement for the running task. The engine
+// delivers it at the next iteration boundary; it never starts a second run.
+func (e *Engine) QueueUserMessage(text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return fmt.Errorf("supplemental user input must not be empty")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.queuedUserInputs) >= maxQueuedUserInputs {
+		return fmt.Errorf("too many queued supplements (%d); wait for the next step to consume them", maxQueuedUserInputs)
+	}
+	e.queuedUserInputs = append(e.queuedUserInputs, text)
+	return nil
+}
+
+func (e *Engine) takeQueuedUserInputs() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.queuedUserInputs) == 0 {
+		return nil
+	}
+	queued := e.queuedUserInputs
+	e.queuedUserInputs = nil
+	return queued
+}
+
+// clearQueuedUserInputs drops supplements that outlived their run.
+func (e *Engine) clearQueuedUserInputs() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.queuedUserInputs = nil
+}
+
 // repairDanglingToolCalls pairs any assistant tool call that has no recorded
 // result. It is idempotent: a fully paired history is returned unchanged.
 //
@@ -450,12 +592,16 @@ func adjustCompactionBoundary(history []ConversationItem, boundary int) int {
 // cache), so a tool disabled by a transient backend failure recovers on the
 // next run instead of staying disabled for the whole session lifetime.
 func (e *Engine) filterUnavailableToolSpecs(ctx context.Context, specs []tools.ToolSpec) []tools.ToolSpec {
-	if len(specs) == 0 {
+	return e.filterUnavailableToolSpecsWithRegistry(ctx, e.registry, specs)
+}
+
+func (e *Engine) filterUnavailableToolSpecsWithRegistry(ctx context.Context, registry *tools.Registry, specs []tools.ToolSpec) []tools.ToolSpec {
+	if len(specs) == 0 || registry == nil {
 		return specs
 	}
 	filtered := make([]tools.ToolSpec, 0, len(specs))
 	for _, spec := range specs {
-		tool, err := e.registry.Get(spec.Function.Name)
+		tool, err := registry.Get(spec.Function.Name)
 		if err == nil {
 			if checker, ok := tool.(tools.AvailabilityTool); ok {
 				if checkErr := probeToolAvailability(ctx, checker); checkErr != nil {
@@ -499,6 +645,14 @@ func probeToolAvailability(ctx context.Context, checker tools.AvailabilityTool) 
 			log.Printf("engine: availability probe hit its %s budget; keeping the tool advertised", availabilityProbeTimeout)
 			return nil
 		}
+		// A timeout inside the check itself (for example its own HTTP client
+		// budget) is just as inconclusive, including when a cached negative is
+		// replayed. The call will report a structured failure if the backend is
+		// genuinely unreachable, so a slow dependency must not hide the tool.
+		if err != nil && ctx.Err() == nil && isTimeoutError(err) {
+			log.Printf("engine: availability probe timed out; keeping the tool advertised: %v", err)
+			return nil
+		}
 		return err
 	case <-probeCtx.Done():
 		if ctx.Err() != nil {
@@ -512,14 +666,7 @@ func probeToolAvailability(ctx context.Context, checker tools.AvailabilityTool) 
 }
 
 func (e *Engine) prepareRuntimeTools(ctx context.Context, emit func(RuntimeEvent)) {
-	for _, tool := range e.registry.ListTools() {
-		if next, ok := tool.(eventEmitterAware); ok {
-			next.SetEventEmitter(emit)
-		}
-		if next, ok := tool.(executionContextAware); ok {
-			next.SetExecutionContext(ctx)
-		}
-	}
+	prepareRegistryRuntimeTools(e.registry, ctx, emit)
 }
 
 func toolCapability(tool tools.Tool) tools.ToolCapability {
@@ -540,11 +687,17 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 	if emit == nil {
 		panic("agent runtime event emitter must not be nil")
 	}
+	// The run clock starts before setup so the reported budget covers the whole
+	// turn, including availability probes and tool setup.
+	runStartedAt := time.Now()
 	// A run can end without completing its tool batch (cancellation, engine
 	// error, iteration limit). An assistant tool call left unanswered would make
 	// the next request in this session invalid, so the history is repaired on
 	// every exit path.
 	defer e.repairDanglingToolCalls()
+	// A supplement queued after this run ended belongs to no run; drop it so it
+	// cannot leak into the next task.
+	defer e.clearQueuedUserInputs()
 	// Usage is an operational fact about the run, so it is reported once the run
 	// settles on every exit path.
 	defer func() {
@@ -558,7 +711,11 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 			TotalTokens:      promptTokens + completionTokens,
 		}})
 	}()
-	e.prepareRuntimeTools(ctx, emit)
+	e.mu.Lock()
+	baseRegistry := e.registry
+	e.mu.Unlock()
+	runRegistry := baseRegistry.CloneForRun()
+	prepareRegistryRuntimeTools(runRegistry, ctx, emit)
 	// Usage is reported per run, so the accumulator starts clean. The Engine
 	// lives for the whole session; without this reset every later run would
 	// report the session's cumulative usage as its own.
@@ -568,13 +725,14 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 	e.mu.Unlock()
 	e.clearAbandonedSuspension()
 
-	e.mu.Lock()
-	toolSpecs := e.registry.GetToolSpecs()
-	e.mu.Unlock()
+	var toolSpecs []tools.ToolSpec
+	if runRegistry != nil {
+		toolSpecs = runRegistry.GetToolSpecs()
+	}
 	// Availability probes do live HTTP checks on cache expiry (RunPythonTool:
 	// up to ~5-6s while the executor is unhealthy), so they must not run
 	// inside e.mu; otherwise one bad backend stalls every Run start.
-	toolSpecs = e.filterUnavailableToolSpecs(ctx, toolSpecs)
+	toolSpecs = e.filterUnavailableToolSpecsWithRegistry(ctx, runRegistry, toolSpecs)
 
 	userTask := userInput
 	if userInput != "" {
@@ -595,6 +753,22 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 	var injectedDeliveryVersion uint64
 	finalMarkupRejects := 0
 
+	// Caller-provided runtime facts plus the deployment's wall-clock budget. The
+	// budget block is rebuilt for every request so it reflects elapsed time; an
+	// unset budget adds nothing.
+	runtimeVars := func() []RuntimeContextBlock {
+		var base []RuntimeContextBlock
+		if getRuntimeVars != nil {
+			base = getRuntimeVars()
+		}
+		blocks := make([]RuntimeContextBlock, 0, len(base)+1)
+		blocks = append(blocks, base...)
+		if fact, ok := runBudgetFact(runStartedAt); ok {
+			blocks = append(blocks, fact)
+		}
+		return blocks
+	}
+
 	for i := 1; ; i++ {
 		select {
 		case <-ctx.Done():
@@ -608,13 +782,29 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 			return
 		}
 
+		// Mid-run user input: the user corrected or supplemented the task while
+		// it was already running. The turns join history as ordinary user turns,
+		// and one runtime fact tells the model they extend the current goal
+		// instead of replacing it, so completed work is not restarted.
+		if queued := e.takeQueuedUserInputs(); len(queued) > 0 {
+			e.mu.Lock()
+			for _, content := range queued {
+				e.history = append(e.history, ConversationItem{Role: LLMRoleUser, Content: content})
+			}
+			e.mu.Unlock()
+			continuationFacts = append(continuationFacts, RuntimeContextBlock{
+				Name: "mid_run_user_input",
+				Role: LLMRoleUser,
+				Content: fmt.Sprintf(
+					`{"count":%d,"note":"These user turns arrived while the task was already running. They are corrections or supplements to the current goal, not a new task: keep the work already done, incorporate them, and continue toward the same deliverable."}`,
+					len(queued),
+				),
+			})
+		}
+
 		// Context pressure is controlled before the request is sent, so an
 		// over-budget prompt is never issued first and trimmed afterwards.
-		bundle := e.prepareRequestBundle(ctx, emit, userTask, getRuntimeVars, continuationFacts, toolSpecs)
-		// Continuation facts describe one follow-up request only. Clearing them
-		// here keeps a stale delivery-state fact from being re-injected on every
-		// later iteration of the same run.
-		continuationFacts = nil
+		bundle := e.prepareRequestBundle(ctx, emit, userTask, runtimeVars, continuationFacts, toolSpecs)
 
 		// The request is assembled first so the new user turn travels as the
 		// task, not twice. It enters history before the call is issued: the
@@ -630,9 +820,30 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 			userTask = ""
 		}
 
-		resp, llmErr := e.llm.ChatWithTools(ctx, bundle, toolSpecs)
+		overflowRetried := false
+		var resp *LLMResponse
+		var llmErr error
+		for {
+			resp, llmErr = e.llm.ChatWithToolsObserved(ctx, bundle, toolSpecs, func(obs LLMRequestObservation) {
+				emitLLMObservation(emit, obs)
+			})
+			if llmErr == nil || overflowRetried || !isContextWindowExceededError(llmErr) {
+				break
+			}
+			recovered, _ := e.recoverFromContextOverflow(ctx, emit)
+			if !recovered {
+				break
+			}
+			overflowRetried = true
+			bundle = e.buildBundle("", runtimeVars, continuationFacts, nil)
+		}
+		// Continuation facts describe one follow-up request only. Clearing them
+		// here keeps a stale delivery-state fact from being re-injected on every
+		// later iteration of the same run.
+		continuationFacts = nil
 		if llmErr != nil {
-			emitEngineError(emit, "llm_request_failed", "模型服务调用失败", llmErr)
+			code, message := llmErrorClassification(llmErr)
+			emitEngineError(emit, code, message, llmErr)
 			return
 		}
 
@@ -652,7 +863,7 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 		choice := resp.Choices[0]
 
 		// 有文本内容时，推送模型面向用户的状态说明。
-		if choice.Message.Content != "" {
+		if strings.TrimSpace(choice.Message.Content) != "" {
 			if len(choice.Message.ToolCalls) > 0 {
 				emit(RuntimeEvent{Type: EventAssistantStatus, Data: AssistantStatusData{Content: choice.Message.Content}})
 			} else {
@@ -726,7 +937,7 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 
 		// 处理工具调用
 		if len(choice.Message.ToolCalls) > 0 {
-			if err := validateToolCallBatch(e.registry, choice.Message.ToolCalls); err != nil {
+			if err := validateToolCallBatch(runRegistry, choice.Message.ToolCalls); err != nil {
 				emitEngineError(emit, "invalid_tool_call_batch", "工具调用批次不符合协议", err)
 				return
 			}
@@ -737,199 +948,13 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 
 			// The batch is planned once so admission and concurrency are
 			// decided in the model's order; the loop below only consumes them.
-			plan, planErr := e.planToolCalls(ctx, choice.Message.ToolCalls)
+			plan, planErr := e.planToolCallsWithRegistry(ctx, runRegistry, choice.Message.ToolCalls)
 			if planErr != nil {
 				emitEngineError(emit, "tool_not_available", "请求的工具不可用", planErr)
 				return
 			}
-			futures := make(map[string]*toolFuture)
-			parallelBudget := make(chan struct{}, maxParallelToolCalls())
-
-			for index, planned := range plan {
-				toolCall := planned.call
-				registeredTool := planned.tool
-				capability := planned.capability
-
-				// Single admission point: a gated action never executes without
-				// a receipt that authorizes exactly this call. Both a missing
-				// receipt and an unverifiable one are closed.
-				if planned.admission.Kind != tools.AdmissionAllow {
-					if blocked, blockedErr := e.blockToolCall(emit, toolCall, planned.admission); blockedErr != nil {
-						emitEngineError(emit, "tool_admission_failed", "处理授权拦截失败", blockedErr)
-						return
-					} else if blocked {
-						continue
-					}
-				}
-
-				// Start the maximal run of parallel-safe calls beginning here.
-				// An exclusive call is never overlapped, so it stays an
-				// ordering barrier.
-				if planned.safe {
-					startParallelRun(plan, index, futures, parallelBudget, ctx, e.registry)
-				}
-
-				toolSpan := llmDebugWriter.StartSpan(
-					TraceMetadataFromContext(ctx),
-					"tool",
-					toolCall.Function.Name,
-					"",
-					toolCall.ID,
-				)
-
-				argPath := llmDebugWriter.WriteBlob(toolSpan, "arguments.json", []byte(toolCall.Function.Arguments))
-				llmDebugWriter.WriteEvent(toolSpan, "tool.call", map[string]interface{}{
-					"tool_name":        toolCall.Function.Name,
-					"tool_call_id":     toolCall.ID,
-					"arguments_path":   argPath,
-					"arguments_bytes":  len([]byte(toolCall.Function.Arguments)),
-					"arguments_sha256": blobSHA256([]byte(toolCall.Function.Arguments)),
-				})
-
-				// 执行工具
-				start := time.Now()
-
-				if capability.RunControl == "suspend" {
-					provider, ok := registeredTool.(suspensionEventTool)
-					if !ok {
-						emitEngineError(emit, "invalid_suspension_contract", "工具挂起协议无效", nil)
-						return
-					}
-					suspendStart := time.Now()
-					event, suspendErr := provider.SuspensionEvent(toolCall.ID, json.RawMessage(toolCall.Function.Arguments))
-					if suspendErr != nil {
-						// Invalid suspension arguments are a recoverable tool
-						// failure, not an engine failure: feed the contract
-						// error back to the model as a tool result so it can
-						// correct the arguments and retry.
-						log.Printf("Tool %s error: %v", toolCall.Function.Name, suspendErr)
-						metrics.ToolCallsTotal.WithLabelValues(toolCall.Function.Name, "failure").Inc()
-						failureBytes, marshalErr := json.Marshal(map[string]interface{}{
-							"ok":      false,
-							"tool":    toolCall.Function.Name,
-							"message": "invalid suspension tool arguments: " + suspendErr.Error(),
-						})
-						if marshalErr != nil {
-							emitEngineError(emit, "invalid_suspension_event", "工具挂起事件无效", suspendErr)
-							return
-						}
-						emit(RuntimeEvent{
-							Type: EventToolResult,
-							Data: ToolResultData{
-								ID:       toolCall.ID,
-								Name:     toolCall.Function.Name,
-								Result:   string(failureBytes),
-								Duration: time.Since(suspendStart).Milliseconds(),
-								Success:  false,
-							},
-						})
-						e.mu.Lock()
-						e.history = append(e.history, ConversationItem{
-							Role:       LLMRoleTool,
-							Content:    string(failureBytes),
-							ToolCallID: toolCall.ID,
-						})
-						e.mu.Unlock()
-						continue
-					}
-					// The call stays unanswered until the user replies; pairing
-					// repair must not synthesize an outcome for it.
-					e.mu.Lock()
-					e.pendingSuspensionID = toolCall.ID
-					e.mu.Unlock()
-					emit(event)
-					return
-				}
-
-				emit(RuntimeEvent{
-					Type: EventToolCall,
-					Data: ToolCallData{
-						ID:        toolCall.ID,
-						Name:      toolCall.Function.Name,
-						Arguments: json.RawMessage(toolCall.Function.Arguments),
-					},
-				})
-
-				result, execErr := runPlannedToolCall(ctx, e.registry, toolCall, futures)
-
-				duration := time.Since(start).Milliseconds()
-
-				// If we got canceled during execution (or context ended), drop the result and abort the tool loop.
-				if ctx.Err() != nil {
-					emit(RuntimeEvent{Type: EventRunCancelled, Data: ErrorData{Message: "任务已取消"}})
-					return
-				}
-
-				result, success, contractErr := normalizeToolExecutionResult(toolCall.Function.Name, result, execErr)
-				e.recordToolOutcome(toolCall.Function.Name, result, success)
-				if contractErr != nil {
-					execErr = contractErr
-					log.Printf("Tool %s returned an invalid result contract: %v", toolCall.Function.Name, contractErr)
-				}
-				status := "success"
-				if !success {
-					status = "failure"
-				}
-				metrics.ToolCallsTotal.WithLabelValues(toolCall.Function.Name, status).Inc()
-				metrics.ToolCallDuration.WithLabelValues(toolCall.Function.Name).Observe(float64(duration) / 1000)
-				if execErr != nil {
-					log.Printf("Tool %s error: %v", toolCall.Function.Name, execErr)
-				}
-				resultBytes := []byte(result)
-				resultPath := llmDebugWriter.WriteBlob(toolSpan, "result.txt", resultBytes)
-				llmDebugWriter.WriteEvent(toolSpan, "tool.result", map[string]interface{}{
-					"tool_name":       toolCall.Function.Name,
-					"tool_call_id":    toolCall.ID,
-					"duration_ms":     duration,
-					"success":         success,
-					"result_preview":  clipText(result, 300),
-					"result_bytes":    len(resultBytes),
-					"result_sha256":   blobSHA256(resultBytes),
-					"result_path":     resultPath,
-					"execution_error": errorString(execErr),
-				})
-
-				// 通知前端: 工具结果
-				emit(RuntimeEvent{
-					Type: EventToolResult,
-					Data: ToolResultData{
-						ID:       toolCall.ID,
-						Name:     toolCall.Function.Name,
-						Result:   result,
-						Duration: duration,
-						Success:  success,
-					},
-				})
-				if ctx.Err() != nil {
-					emit(RuntimeEvent{Type: EventRunCancelled, Data: ErrorData{Message: "任务已取消"}})
-					return
-				}
-
-				// 将工具结果加入消息历史
-				compactedResult, compactErr := compactToolResult(toolCall.Function.Name, result)
-				if compactErr != nil {
-					emitEngineError(emit, "tool_result_compaction_failed", "处理工具结果失败", compactErr)
-					return
-				}
-				compactedResult = pruneToolResultForHistory(toolCall.Function.Name, compactedResult)
-				e.recordRepeatCall(toolCall)
-				e.mu.Lock()
-				e.history = append(e.history, ConversationItem{
-					Role:       LLMRoleTool,
-					Content:    compactedResult,
-					ToolCallID: toolCall.ID,
-				})
-				e.mu.Unlock()
-
-				if capability.DeliveryBoundary && isSuccessfulDeliveryBoundaryResult(result) {
-					summary, summaryErr := e.finalResponseAfterFinalize(ctx, getRuntimeVars)
-					if summaryErr != nil {
-						emitEngineError(emit, "final_response_failed", "生成最终回复失败", summaryErr)
-						return
-					}
-					emit(RuntimeEvent{Type: EventRunCompleted, Data: CompleteData{Summary: summary}})
-					return
-				}
+			if e.executePlannedBatch(ctx, runRegistry, plan, getRuntimeVars, emit) {
+				return
 			}
 
 			continue // 继续循环
@@ -944,6 +969,217 @@ func (e *Engine) Run(ctx context.Context, userInput string, getRuntimeVars func(
 		return
 	}
 
+}
+
+// executePlannedBatch executes one planned tool-call batch. It cancels and
+// drains all started parallel-safe goroutines on every exit path, including
+// early returns from suspension, cancellation, error, or report finalization.
+func (e *Engine) executePlannedBatch(
+	ctx context.Context,
+	runRegistry *tools.Registry,
+	plan []plannedToolCall,
+	getRuntimeVars func() []RuntimeContextBlock,
+	emit func(RuntimeEvent),
+) (done bool) {
+	futures := make(map[string]*toolFuture)
+	parallelBudget := make(chan struct{}, maxParallelToolCalls())
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer func() {
+		cancelBatch()
+		for _, future := range futures {
+			future.wait()
+		}
+	}()
+
+	for index, planned := range plan {
+		toolCall := planned.call
+		registeredTool := planned.tool
+		capability := planned.capability
+
+		// Single admission point: a gated action never executes without
+		// a receipt that authorizes exactly this call. Both a missing
+		// receipt and an unverifiable one are closed.
+		if planned.admission.Kind != tools.AdmissionAllow {
+			if blocked, blockedErr := e.blockToolCall(emit, toolCall, planned.admission); blockedErr != nil {
+				emitEngineError(emit, "tool_admission_failed", "处理授权拦截失败", blockedErr)
+				return true
+			} else if blocked {
+				continue
+			}
+		}
+
+		// Start the maximal run of parallel-safe calls beginning here.
+		// An exclusive call is never overlapped, so it stays an
+		// ordering barrier.
+		if planned.safe {
+			startParallelRun(plan, index, futures, parallelBudget, batchCtx, runRegistry)
+		}
+
+		toolSpan := llmDebugWriter.StartSpan(
+			TraceMetadataFromContext(ctx),
+			"tool",
+			toolCall.Function.Name,
+			"",
+			toolCall.ID,
+		)
+
+		argPath := llmDebugWriter.WriteBlob(toolSpan, "arguments.json", []byte(toolCall.Function.Arguments))
+		llmDebugWriter.WriteEvent(toolSpan, "tool.call", map[string]interface{}{
+			"tool_name":        toolCall.Function.Name,
+			"tool_call_id":     toolCall.ID,
+			"arguments_path":   argPath,
+			"arguments_bytes":  len([]byte(toolCall.Function.Arguments)),
+			"arguments_sha256": blobSHA256([]byte(toolCall.Function.Arguments)),
+		})
+
+		// 执行工具
+		start := time.Now()
+
+		if capability.RunControl == "suspend" {
+			provider, ok := registeredTool.(suspensionEventTool)
+			if !ok {
+				emitEngineError(emit, "invalid_suspension_contract", "工具挂起协议无效", nil)
+				return true
+			}
+			suspendStart := time.Now()
+			event, suspendErr := provider.SuspensionEvent(toolCall.ID, json.RawMessage(toolCall.Function.Arguments))
+			if suspendErr != nil {
+				// Invalid suspension arguments are a recoverable tool
+				// failure, not an engine failure: feed the contract
+				// error back to the model as a tool result so it can
+				// correct the arguments and retry.
+				log.Printf("Tool %s error: %v", toolCall.Function.Name, suspendErr)
+				metrics.ToolCallsTotal.WithLabelValues(toolCall.Function.Name, "failure").Inc()
+				failureBytes, marshalErr := json.Marshal(map[string]interface{}{
+					"ok":      false,
+					"tool":    toolCall.Function.Name,
+					"message": "invalid suspension tool arguments: " + suspendErr.Error(),
+				})
+				if marshalErr != nil {
+					emitEngineError(emit, "invalid_suspension_event", "工具挂起事件无效", suspendErr)
+					return true
+				}
+				emit(RuntimeEvent{
+					Type: EventToolResult,
+					Data: ToolResultData{
+						ID:       toolCall.ID,
+						Name:     toolCall.Function.Name,
+						Result:   string(failureBytes),
+						Duration: time.Since(suspendStart).Milliseconds(),
+						Success:  false,
+					},
+				})
+				e.mu.Lock()
+				e.history = append(e.history, ConversationItem{
+					Role:         LLMRoleTool,
+					Content:      string(failureBytes),
+					ToolCallID:   toolCall.ID,
+					ToolCallName: toolCall.Function.Name,
+				})
+				e.mu.Unlock()
+				continue
+			}
+			// The call stays unanswered until the user replies; pairing
+			// repair must not synthesize an outcome for it.
+			e.mu.Lock()
+			e.pendingSuspensionID = toolCall.ID
+			e.mu.Unlock()
+			emit(event)
+			return true
+		}
+
+		emit(RuntimeEvent{
+			Type: EventToolCall,
+			Data: ToolCallData{
+				ID:        toolCall.ID,
+				Name:      toolCall.Function.Name,
+				Arguments: json.RawMessage(toolCall.Function.Arguments),
+			},
+		})
+
+		result, execErr := runPlannedToolCall(batchCtx, runRegistry, toolCall, futures)
+
+		duration := time.Since(start).Milliseconds()
+
+		// If we got canceled during execution (or context ended), drop the result and abort the tool loop.
+		if ctx.Err() != nil {
+			emit(RuntimeEvent{Type: EventRunCancelled, Data: ErrorData{Message: "任务已取消"}})
+			return true
+		}
+
+		result, success, contractErr := normalizeToolExecutionResult(toolCall.Function.Name, result, execErr)
+		e.recordToolOutcome(toolCall.Function.Name, result, success)
+		if contractErr != nil {
+			execErr = contractErr
+			log.Printf("Tool %s returned an invalid result contract: %v", toolCall.Function.Name, contractErr)
+		}
+		status := "success"
+		if !success {
+			status = "failure"
+		}
+		metrics.ToolCallsTotal.WithLabelValues(toolCall.Function.Name, status).Inc()
+		metrics.ToolCallDuration.WithLabelValues(toolCall.Function.Name).Observe(float64(duration) / 1000)
+		if execErr != nil {
+			log.Printf("Tool %s error: %v", toolCall.Function.Name, execErr)
+		}
+		resultBytes := []byte(result)
+		resultPath := llmDebugWriter.WriteBlob(toolSpan, "result.txt", resultBytes)
+		llmDebugWriter.WriteEvent(toolSpan, "tool.result", map[string]interface{}{
+			"tool_name":       toolCall.Function.Name,
+			"tool_call_id":    toolCall.ID,
+			"duration_ms":     duration,
+			"success":         success,
+			"result_preview":  clipText(result, 300),
+			"result_bytes":    len(resultBytes),
+			"result_sha256":   blobSHA256(resultBytes),
+			"result_path":     resultPath,
+			"execution_error": errorString(execErr),
+		})
+
+		// 通知前端: 工具结果
+		emit(RuntimeEvent{
+			Type: EventToolResult,
+			Data: ToolResultData{
+				ID:       toolCall.ID,
+				Name:     toolCall.Function.Name,
+				Result:   result,
+				Duration: duration,
+				Success:  success,
+			},
+		})
+		if ctx.Err() != nil {
+			emit(RuntimeEvent{Type: EventRunCancelled, Data: ErrorData{Message: "任务已取消"}})
+			return true
+		}
+
+		// 将工具结果加入消息历史
+		compactedResult, compactErr := compactToolResult(toolCall.Function.Name, result)
+		if compactErr != nil {
+			emitEngineError(emit, "tool_result_compaction_failed", "处理工具结果失败", compactErr)
+			return true
+		}
+		compactedResult = pruneToolResultForHistory(toolCall.Function.Name, compactedResult)
+		e.recordRepeatCall(toolCall)
+		e.mu.Lock()
+		e.history = append(e.history, ConversationItem{
+			Role:         LLMRoleTool,
+			Content:      compactedResult,
+			ToolCallID:   toolCall.ID,
+			ToolCallName: toolCall.Function.Name,
+		})
+		e.mu.Unlock()
+
+		if capability.DeliveryBoundary && isSuccessfulDeliveryBoundaryResult(result) {
+			summary, summaryErr := e.finalResponseAfterFinalize(ctx, getRuntimeVars, emit)
+			if summaryErr != nil {
+				emitEngineError(emit, "final_response_failed", "生成最终回复失败", summaryErr)
+				return true
+			}
+			emit(RuntimeEvent{Type: EventRunCompleted, Data: CompleteData{Summary: summary}})
+			return true
+		}
+	}
+	return false
 }
 
 func validateToolCallBatch(registry *tools.Registry, calls []LLMToolCall) error {
@@ -984,7 +1220,7 @@ func isSuccessfulDeliveryBoundaryResult(result string) bool {
 	return ok && finalized && deliveryState == "finalized"
 }
 
-func (e *Engine) finalResponseAfterFinalize(ctx context.Context, getRuntimeVars func() []RuntimeContextBlock) (string, error) {
+func (e *Engine) finalResponseAfterFinalize(ctx context.Context, getRuntimeVars func() []RuntimeContextBlock, emit func(RuntimeEvent)) (string, error) {
 	bundle := e.buildBundle("", getRuntimeVars, nil, e.takeReportView())
 	baseHistory := append([]ConversationItem(nil), bundle.History...)
 
@@ -996,7 +1232,9 @@ func (e *Engine) finalResponseAfterFinalize(ctx context.Context, getRuntimeVars 
 	var reasoningContent string
 	var usage LLMUsage
 	for attempt := 0; ; attempt++ {
-		resp, err := e.llm.ChatWithTools(ctx, bundle, nil)
+		resp, err := e.llm.ChatWithToolsObserved(ctx, bundle, nil, func(obs LLMRequestObservation) {
+			emitLLMObservation(emit, obs)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -1187,6 +1425,20 @@ func (e *Engine) ProvideAskUserResult(userResponse, actorUserID string) (Approva
 			}
 		}
 		if !hasResult {
+			// The skip sentinel is only valid for a question the model declared
+			// optional. A required question must still be answered, otherwise
+			// "required" would mean nothing.
+			if ask.Args.Authorization == nil && ask.Args.Required != nil && *ask.Args.Required && isSkipUserResponse(userResponse) {
+				return outcome, fmt.Errorf("user_request_input is required and cannot be skipped")
+			}
+			// A structured selection is validated against the question's own
+			// options. Prose answers are still accepted, so other clients and
+			// scenario fixtures keep working.
+			if ask.Args.Authorization == nil {
+				if err := validateSelectionUserResponse(ask.Args, userResponse); err != nil {
+					return outcome, err
+				}
+			}
 			receiptID := ""
 			approved := false
 			if ask.Args.Authorization != nil {
@@ -1227,9 +1479,10 @@ func (e *Engine) ProvideAskUserResult(userResponse, actorUserID string) (Approva
 				return outcome, err
 			}
 			e.history = append(e.history, ConversationItem{
-				Role:       LLMRoleTool,
-				Content:    toolResult,
-				ToolCallID: ask.ID,
+				Role:         LLMRoleTool,
+				Content:      toolResult,
+				ToolCallID:   ask.ID,
+				ToolCallName: "user_request_input",
 			})
 			if e.pendingSuspensionID == ask.ID {
 				// The question is answered, so pairing repair may treat this
@@ -1357,41 +1610,61 @@ func (e *Engine) VerifyApproval(receiptID string, request tools.ApprovalRequest)
 
 // CommitWithConfirmationReceipt serializes validation, the caller's durable
 // commit, and single-use consumption so a failed commit does not burn the receipt.
+// The commit callback runs outside e.mu so DB/network I/O never stalls the engine lock.
 func (e *Engine) CommitWithConfirmationReceipt(receiptID, action, resourceRef, payloadJSON string, commit func(actorUserID string) error) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if commit == nil {
 		return fmt.Errorf("confirmation commit callback is required")
 	}
 	if receiptID == "" || receiptID != strings.TrimSpace(receiptID) || action == "" || action != strings.TrimSpace(action) || resourceRef == "" || resourceRef != strings.TrimSpace(resourceRef) {
 		return fmt.Errorf("confirmation receipt ID, action, and resource reference must be non-empty exact values")
 	}
-	receipt := e.confirmationReceipts[receiptID]
-	if receipt == nil {
-		return fmt.Errorf("confirmation receipt not found")
-	}
-	if receipt.ConsumedAt != nil {
-		return fmt.Errorf("confirmation receipt has already been consumed")
-	}
-	if !receipt.ExpiresAt.IsZero() && time.Now().After(receipt.ExpiresAt) {
-		delete(e.confirmationReceipts, receiptID)
-		return fmt.Errorf("confirmation receipt has expired; ask the user for authorization again")
-	}
-	if action == "" || receipt.Action != action {
-		return fmt.Errorf("confirmation receipt action does not match %q", action)
-	}
-	if resourceRef == "" || receipt.ResourceRef != resourceRef {
-		return fmt.Errorf("confirmation receipt resource does not match %q", resourceRef)
-	}
 	payloadHash, err := authorizationPayloadHash(payloadJSON)
 	if err != nil {
 		return err
 	}
+
+	e.mu.Lock()
+	receipt := e.confirmationReceipts[receiptID]
+	if receipt == nil {
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt not found")
+	}
+	if receipt.ConsumedAt != nil {
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt has already been consumed")
+	}
+	if receipt.committing {
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt commit is already in progress")
+	}
+	if !receipt.ExpiresAt.IsZero() && time.Now().After(receipt.ExpiresAt) {
+		delete(e.confirmationReceipts, receiptID)
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt has expired; ask the user for authorization again")
+	}
+	if receipt.Action != action {
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt action does not match %q", action)
+	}
+	if receipt.ResourceRef != resourceRef {
+		e.mu.Unlock()
+		return fmt.Errorf("confirmation receipt resource does not match %q", resourceRef)
+	}
 	if receipt.PayloadHash != payloadHash {
+		e.mu.Unlock()
 		return fmt.Errorf("confirmation receipt payload does not match authorized change")
 	}
-	if err := commit(receipt.ActorUserID); err != nil {
-		return err
+	receipt.committing = true
+	actorUserID := receipt.ActorUserID
+	e.mu.Unlock()
+
+	commitErr := commit(actorUserID)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	receipt.committing = false
+	if commitErr != nil {
+		return commitErr
 	}
 	now := time.Now()
 	receipt.ConsumedAt = &now
@@ -1413,6 +1686,12 @@ func buildAskUserToolResult(userResponse, receiptID string) (string, error) {
 	if strings.TrimSpace(userResponse) != "" && jsoncontract.Decode([]byte(userResponse), &parsed) == nil {
 		payload["response"] = parsed
 		payload["response_json"] = true
+		if object, ok := parsed.(map[string]interface{}); ok {
+			if responseType, _ := object["response_type"].(string); responseType == "skip" {
+				payload["skipped"] = true
+				payload["ui_summary"] = "用户跳过了本次提问。"
+			}
+		}
 	} else {
 		payload["response"] = userResponse
 	}
@@ -1421,6 +1700,73 @@ func buildAskUserToolResult(userResponse, receiptID string) (string, error) {
 		return "", fmt.Errorf("failed to encode user response: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// isSkipUserResponse reports whether the user dismissed an optional question.
+// The client sends this sentinel only when the question declares required=false.
+func isSkipUserResponse(raw string) bool {
+	var response struct {
+		ResponseType string `json:"response_type"`
+	}
+	if err := json.Unmarshal([]byte(raw), &response); err != nil {
+		return false
+	}
+	return response.ResponseType == "skip"
+}
+
+// selectionUserResponse is the structured answer the UI sends when the user
+// picks from the question's options, with any custom text in custom_response.
+type selectionUserResponse struct {
+	ResponseType      string   `json:"response_type"`
+	SelectedOptionIDs []string `json:"selected_option_ids"`
+	CustomResponse    string   `json:"custom_response"`
+}
+
+// validateSelectionUserResponse checks a structured selection against the
+// options the model actually offered. A non-selection answer is left alone:
+// plain text stays a valid answer for free-form questions.
+func validateSelectionUserResponse(args askUserToolCallArguments, raw string) error {
+	var response selectionUserResponse
+	if err := json.Unmarshal([]byte(raw), &response); err != nil {
+		return nil
+	}
+	if response.ResponseType != "selection" {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(args.Options))
+	for _, option := range args.Options {
+		allowed[option.ID] = struct{}{}
+	}
+	// Validate only what the question actually declares: a question rebuilt from
+	// an older log may carry fewer fields, and rejecting those answers would
+	// break resuming a run that is otherwise valid.
+	hasOptions := len(args.Options) > 0
+	seen := make(map[string]struct{}, len(response.SelectedOptionIDs))
+	for _, id := range response.SelectedOptionIDs {
+		if hasOptions {
+			if _, ok := allowed[id]; !ok {
+				return fmt.Errorf("selection response references unknown option %q", id)
+			}
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return fmt.Errorf("selection response repeats option %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if args.SelectionMode == "single" && len(response.SelectedOptionIDs) > 1 {
+		return fmt.Errorf("selection response selected %d options for a single-choice question", len(response.SelectedOptionIDs))
+	}
+	// allow_custom only constrains option questions: a question without options
+	// is answered by text by definition, and a rebuilt log may not carry the
+	// original flag.
+	if hasOptions && args.AllowCustom != nil && !*args.AllowCustom && strings.TrimSpace(response.CustomResponse) != "" {
+		return fmt.Errorf("selection response must not carry custom text when allow_custom is false")
+	}
+	required := args.Required != nil && *args.Required
+	if required && len(response.SelectedOptionIDs) == 0 && strings.TrimSpace(response.CustomResponse) == "" {
+		return fmt.Errorf("selection response must select an option or provide custom text for a required question")
+	}
+	return nil
 }
 
 func authorizationResponseApproved(raw string, request *ActionAuthorizationRequest) (bool, error) {
@@ -1500,18 +1846,14 @@ func repeatedToolFailureThreshold() int {
 	return defaultRepeatedToolFailureThreshold
 }
 
-// recordToolOutcome tracks deterministic failure streaks per tool and error
-// code. A success clears the streak: the contract is satisfiable after all.
-func (e *Engine) recordToolOutcome(toolName, result string, success bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.failureStreaks == nil {
-		e.failureStreaks = make(map[string]int)
+func recordFailureStreak(streaks map[string]int, toolName, result string, success bool) {
+	if streaks == nil {
+		return
 	}
 	if success {
-		for key := range e.failureStreaks {
+		for key := range streaks {
 			if strings.HasPrefix(key, toolName+"\x00") {
-				delete(e.failureStreaks, key)
+				delete(streaks, key)
 			}
 		}
 		return
@@ -1523,7 +1865,30 @@ func (e *Engine) recordToolOutcome(toolName, result string, success bool) {
 	if _, skip := nonDeterministicToolFailures[code]; skip {
 		return
 	}
-	e.failureStreaks[toolName+"\x00"+code]++
+	streaks[toolName+"\x00"+code]++
+}
+
+func checkFailureStreakBlock(streaks map[string]int, toolName string) (string, int, bool) {
+	threshold := repeatedToolFailureThreshold()
+	prefix := toolName + "\x00"
+	for key, count := range streaks {
+		if !strings.HasPrefix(key, prefix) || count < threshold {
+			continue
+		}
+		return strings.TrimPrefix(key, prefix), count, true
+	}
+	return "", 0, false
+}
+
+// recordToolOutcome tracks deterministic failure streaks per tool and error
+// code. A success clears the streak: the contract is satisfiable after all.
+func (e *Engine) recordToolOutcome(toolName, result string, success bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failureStreaks == nil {
+		e.failureStreaks = make(map[string]int)
+	}
+	recordFailureStreak(e.failureStreaks, toolName, result, success)
 }
 
 // repeatedFailureBlock reports whether a tool has exhausted its deterministic
@@ -1531,15 +1896,7 @@ func (e *Engine) recordToolOutcome(toolName, result string, success bool) {
 func (e *Engine) repeatedFailureBlock(toolName string) (string, int, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	threshold := repeatedToolFailureThreshold()
-	prefix := toolName + "\x00"
-	for key, count := range e.failureStreaks {
-		if !strings.HasPrefix(key, prefix) || count < threshold {
-			continue
-		}
-		return strings.TrimPrefix(key, prefix), count, true
-	}
-	return "", 0, false
+	return checkFailureStreakBlock(e.failureStreaks, toolName)
 }
 
 // toolResultErrorCode extracts the machine-readable code from a structured

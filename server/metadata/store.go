@@ -184,6 +184,7 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS data_sources (
 			id TEXT PRIMARY KEY,
 			workspace_id TEXT NOT NULL,
+			session_id TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			source_type TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'active',
@@ -350,13 +351,23 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	return s.recordSchemaVersion()
+	if err := s.recordSchemaVersion(); err != nil {
+		return err
+	}
+	// The session-scope index covers a column that older databases receive via
+	// applySchemaMigrations, so it cannot live in the CREATE TABLE statement
+	// list above: there CREATE INDEX would run before the ALTER on an old file.
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_data_sources_workspace_session ON data_sources(workspace_id, session_id)`); err != nil {
+		return fmt.Errorf("failed to create data source session index: %w", err)
+	}
+
+	return nil
 }
 
 // SQLiteSchemaVersion is the schema generation this binary expects. It mirrors
 // the highest goose migration applied to Postgres, so both dialects report the
 // same generation.
-const SQLiteSchemaVersion = 6
+const SQLiteSchemaVersion = 7
 
 // recordSchemaVersion writes the current generation and refuses to open a
 // database written by a newer binary. Without a recorded version the only
@@ -406,6 +417,12 @@ var sqliteMigrations = []struct {
 		table:   "analysis_runs",
 		columns: []string{"completion_tokens"},
 		ddl:     `ALTER TABLE analysis_runs ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0`,
+	},
+	{
+		version: 7,
+		table:   "data_sources",
+		columns: []string{"session_id"},
+		ddl:     `ALTER TABLE data_sources ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
 	},
 }
 

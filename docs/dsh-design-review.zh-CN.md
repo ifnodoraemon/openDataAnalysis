@@ -302,7 +302,7 @@ DSH 的对应做法是构建期静态、无缺口、不可运行时改动的格�
 | 压缩摘要伪装成 user 历史消息 | 改为 `history_summary` runtime context 块，history 只保留真实对话 |
 | 无按工具超时 | 新增 `TOOL_CALL_TIMEOUT_SECONDS`（默认 300s）；只约束观测类工具，action 工具不中途放弃 |
 | 派发时不校验可用性 | `planToolCalls` 复用同一可用性判定，失败返回 `tool_unavailable` |
-| 超大结果中段永久丢失 | spill 落盘（内容寻址 id）+ `state_tool_result_inspect` 回读 |
+| 超大结果中段永久丢失 | spill 落盘（内容寻址 id）+ `state_inspect(resource=tool_result)` 回读 |
 | 5000 条静默截断 | `CountByRun` 统计差额，折算进 `omitted_message_count` 事实并记录日志；窗口裁剪改为头尾保留（见 9.3） |
 | repeat notice 在 runtime 层给建议 | 只保留 `tool` 与 `identical_calls` 事实 |
 | 工具描述写死调用顺序 | 改为能力陈述（`source_file` 能读什么、什么可被导入） |
@@ -335,9 +335,9 @@ DSH 的对应做法是构建期静态、无缺口、不可运行时改动的格�
 | 工具 | 作用 |
 |---|---|
 | `job_submit` | 提交 `code_run_python` 或 `data_query_sql`，立即返回 `job_id` |
-| `state_job_inspect` | 读取状态（running/succeeded/failed）、耗时、结果大小与 payload id、失败原因 |
+| `state_inspect(resource=job)` | 读取状态（running/succeeded/failed）、耗时、结果大小与 payload id、失败原因 |
 
-结果内容不新增读取工具：job 结果就是一个 spill payload，用已有的 `state_tool_result_inspect` 按 id 分页读回。这样"按 id 读存储载荷"这个概念只有一处实现，见 `AGENTS.md` 的工具准入规则。
+结果内容不新增读取工具：job 结果就是一个 spill payload，用已有的 `state_inspect(resource=tool_result)` 按 id 分页读回。这样"按 id 读存储载荷"这个概念只有一处实现，见 `AGENTS.md` 的工具准入规则。
 
 设计取向是**不预设路径**：runtime 不替模型决定"提交后要等还是先做别的"，也不在 job 完成时打断当前轮次。模型自己决定何时查。
 
@@ -349,7 +349,7 @@ DSH 的对应做法是构建期静态、无缺口、不可运行时改动的格�
 - **job 属于会话，不属于 run**：提交它的那一轮结束、甚至下一轮开始后仍然可以读结果。执行上下文取提交时的上下文，但用 `context.WithoutCancel` 派生——job 不该因为那一轮被取消而中断。
 - **串行执行**：工具实例是会话级共享的，执行上下文存在字段上，两个 job 并行会互相覆盖上下文，因此 job 执行串行。这是工具实现方式的约束，不是产品限制。
 - **不落库，重启即失**：job 记录只在进程内存。重启后旧 id 返回 `unknown job`，并明确说明"结果未知"，而不是假装仍在运行或失败。这是显式事实，不是静默丢失。
-- **结果复用 spill**：job 结果走与超大工具结果相同的内容寻址存储，由 `state_tool_result_inspect` 分页读回，因此不受上下文窗口限制。
+- **结果复用 spill**：job 结果走与超大工具结果相同的内容寻址存储，由 `state_inspect(resource=tool_result)` 分页读回，因此不受上下文窗口限制。
 - **保留上限**：每个会话保留最近 32 个 job，超出的先淘汰已完成的最旧 job，运行中的不淘汰。
 
 ### 10.3 未做

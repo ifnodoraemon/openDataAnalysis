@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/google/uuid"
 	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/ifnodoraemon/openDataAnalysis/internal/jsoncontract"
+	"github.com/ifnodoraemon/openDataAnalysis/metrics"
 	"github.com/ifnodoraemon/openDataAnalysis/service"
 )
 
@@ -70,7 +70,7 @@ func (t *RunPythonTool) Parameters() json.RawMessage {
 		"properties": {
 			"code": {"type": "string", "description": "Python code to execute."},
 			"timeout": {"type": "integer", "minimum": 5, "maximum": %d, "description": "Explicit timeout in seconds."},
-			"inputs": {"type":"array","description":"Payloads to mount in the sandbox. kind source_file mounts the original bytes of an uploaded data source (id = source_id, as shown by state_session_sources_inspect or upload messages).","items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["analysis_result","artifact","source_file"]},"id":{"type":"string"},"filename":{"type":"string"}},"required":["kind","id"]}}
+			"inputs": {"type":"array","description":"Payloads to mount in the sandbox. kind source_file mounts the original bytes of an uploaded data source (id = source_id, as shown by state_inspect (resource=sources) or upload messages).","items":{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["analysis_result","artifact","source_file"]},"id":{"type":"string"},"filename":{"type":"string"}},"required":["kind","id"]}}
 		},
 		"required": ["code", "timeout"]
 	}`, pythonMaxTimeout()))
@@ -202,8 +202,8 @@ func (t *RunPythonTool) runHealthCheck(ctx context.Context, client *http.Client,
 		return fmt.Errorf("status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	healthNamespace := strings.ReplaceAll(uuid.NewString(), "-", "")
-	body, err := json.Marshal(pyExecRequest{Code: "print('ok')", Timeout: 5, SessionID: "health_" + healthNamespace, WorkspaceID: "health_" + healthNamespace})
+	healthNamespace := "health_check"
+	body, err := json.Marshal(pyExecRequest{Code: "print('ok')", Timeout: 5, SessionID: healthNamespace, WorkspaceID: healthNamespace})
 	if err != nil {
 		return fmt.Errorf("failed to encode execute health request: %w", err)
 	}
@@ -313,20 +313,33 @@ func (t *RunPythonTool) Execute(args json.RawMessage) (string, error) {
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
+		metrics.PythonExecutionsTotal.WithLabelValues("error").Inc()
 		return "", fmt.Errorf("Python MCP service unavailable: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024+1))
 	if err != nil {
+		metrics.PythonExecutionsTotal.WithLabelValues("error").Inc()
 		return "", fmt.Errorf("failed to read Python execution response: %w", err)
 	}
+	if len(body) > 10*1024*1024 {
+		metrics.PythonExecutionsTotal.WithLabelValues("error").Inc()
+		return "", fmt.Errorf("Python execution response exceeds the 10 MiB limit and was truncated")
+	}
 	if resp.StatusCode >= 300 {
+		metrics.PythonExecutionsTotal.WithLabelValues("error").Inc()
 		return "", fmt.Errorf("Python MCP service returned status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var result pyExecResponse
 	if err := jsoncontract.Decode(body, &result); err != nil {
+		metrics.PythonExecutionsTotal.WithLabelValues("error").Inc()
 		return "", fmt.Errorf("failed to parse Python execution result: %w", err)
+	}
+	if result.Success {
+		metrics.PythonExecutionsTotal.WithLabelValues("success").Inc()
+	} else {
+		metrics.PythonExecutionsTotal.WithLabelValues("failed").Inc()
 	}
 
 	artifacts := make([]ArtifactRecord, 0, len(result.Files))

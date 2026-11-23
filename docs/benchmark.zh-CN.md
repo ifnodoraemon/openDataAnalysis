@@ -121,6 +121,8 @@ python scripts/render_scenario_checklist.py \
 
 原因：300s 会让"长"场景在正常产出报告块的中途被截断（实测 19/24 在 300s 被截断、600s 全部通过），把正常工作判成失败。超时是评测参数，不是能力判据。
 
+录制基线时建议把 `RUN_BUDGET_SECONDS` 设为略小于场景超时（如 600s 的场景设 540）：大于 0 时，运行时会在每次模型请求前注入一条 `run_budget` 运行时事实（`budget_seconds` / `elapsed_seconds` / `remaining_seconds` / `exhausted`），模型可据此提前收尾。它只影响模型可见的事实，不会杀死 run，也不改变超时判定——调用方超时仍是最终裁决。
+
 ## 结构化失败
 
 `failures_must_be_structured: true` 检查每一次 `tool_result` 失败都带机器可读的 `error_code`。
@@ -187,17 +189,22 @@ MAX_MAIN_LOOP_ITERATIONS=80
 
 ## 并行运行的隔离限制
 
-`--jobs N` 能提速（实测 6 路并行约 3.5 倍），但**当前架构下并行会污染结果**：
+`--jobs N` 能提速（实测 6 路并行约 3.5 倍）。历史上并行会污染结果：
 
-**上传文件是 workspace 级状态，不是 session 级。** 每个场景会看到同一 workspace 里其它并行场景刚上传的文件，`state_session_sources_inspect` 会如实报告"另有 N 个待导入的上传文件"（实测出现过 450 个）。模型可能去分析别人的数据，或对这批文件做出误判。
+**上传文件曾是 workspace 级状态，不是 session 级。** 每个场景会看到同一 workspace 里其它并行场景刚上传的文件，`state_inspect`（`resource=sources`）会如实报告"另有 N 个待导入的上传文件"（实测出现过 450 个）。模型可能去分析别人的数据，或对这批文件做出误判。
 
 实测影响：不稳定场景从串行的 11/30 上升到并行的 19/30。
 
-因此：
+**该限制已解除**（C1，2026-11）：`file_upload` 数据源改为 session 作用域——
 
-- 并行只用于快速冒烟，不用于出基线数字
-- 正式基线用 `--jobs 1`
-- 若要长期并行，需要按 run 隔离工作区（或把上传改成 session 作用域），这是产品级改动，尚未实现
+- `domain.DataSource` 新增 `SessionID`；上传产生的 `EnsureFileSource` 要求传入 `session_id`，生成的 `file_upload` 源带 session 归属。
+- `state_inspect`（`resource=sources`）的 `pending_file_uploads` 只列本 session 的上传源；升级前 `session_id=''` 的历史行仍对全部 session 可见。
+- 连接源（`postgres_connection` / `mysql_connection`）仍按 workspace 共享。
+
+因此现在可以并行采集。但要注意：
+
+- 历史基线（C1 之前）全部来自串行采集，不能与并行结果直接混比；旧数字仍按"并行会污染"解读。
+- 建议基线继续固定一种采集方式。若要改用并行，应单独建立并行基线，并在报告中写明 `--jobs` 值，避免口径漂移。
 
 ## 报告视图捕获与基准
 
@@ -223,3 +230,32 @@ MAX_MAIN_LOOP_ITERATIONS=80
 因此：录制基线、复测、以及任何跨版本对比，都先确认服务端启动日志里的
 `report_view_capture=off`（该字段每启动打印一次）。`facts` 可用于观察
 "有渲染事实时模型表现是否变化"，但不要与 `images` 的结果混在同一组基线里。
+
+---
+
+# 稳定性（pass^k）
+
+单次通过率会掩盖用户真正感受到的东西：一个任务四次里失败一次，聚合成"75% 通过"看起来还行，实际用起来就是坏的。`scripts/stability_report.py` 按任务聚合重复运行结果，报告 pass^k——同一任务连续 k 次全过的概率。
+
+```bash
+python3 scripts/stability_report.py --runs-dir tmp/scenario-runs --k 3
+```
+
+口径：只有 `run_completed` 计为通过；`waiting_user_input`（场景未回答提问）、`timeout`（超出场景预算）、`error`、`cancelled` 都计为未通过。
+
+用 2026-10-22 那批 30 场景 × 3 次的记录跑出来的结果：**pass^3 = 30.0%**，30 个任务里 21 个不稳定（其中 `daily_retail_large` 三次全部超时）。这说明"平均通过率"和"长任务稳定性"是两件不同的事，回归门槛应该按 pass^k 定，而不是按单次率定。
+
+## 稳定性门槛
+
+报告只有能被非零退出码守住时才是门槛。`scripts/stability_gate.py` 读取 `stability_report.py --json` 的输出并按阈值判定：
+
+```bash
+python3 scripts/stability_report.py --runs-dir tmp/scenario-runs --k 3 --json > tmp/stability.json
+python3 scripts/stability_gate.py tmp/stability.json                 # 默认 pass^3 ≥ 60%，且无全部失败的任务
+python3 scripts/stability_gate.py tmp/stability.json --min-pass-k 0.8
+python3 scripts/stability_gate.py tmp/stability.json --allow-flaky   # 部分失败只告警，不阻断门槛
+```
+
+- 退出码：`0` 通过、`1` 未达门槛、`2` 输入无效；未通过时逐条打印失败任务与原因。
+- 运行次数少于 k 的任务无法计算 pass^k，默认同样判为未通过（不能算作已认证基线）。
+- 采集方式必须与基线保持一致：历史数字都来自串行 `--jobs 1`，并行结果不能直接与之混比（见「并行运行的隔离限制」）。

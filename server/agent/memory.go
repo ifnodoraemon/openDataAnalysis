@@ -341,6 +341,21 @@ func (s *SubgoalManager) ListAll() []Subgoal {
 	return res
 }
 
+// SnapshotForFacts atomically reads both the goal list and the active finalize
+// blockers under a single read lock so goal_facts never observes a TOCTOU skew.
+func (s *SubgoalManager) SnapshotForFacts() ([]Subgoal, []string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	goals := make([]Subgoal, len(s.Goals))
+	copy(goals, s.Goals)
+	if len(s.Goals) == 0 {
+		return goals, nil
+	}
+	snapshot := s.snapshotLocked()
+	blockers := s.collectActiveBranchLines(snapshot)
+	return goals, blockers
+}
+
 // Reset 清空全部子目标。
 func (s *SubgoalManager) Reset() {
 	s.mu.Lock()

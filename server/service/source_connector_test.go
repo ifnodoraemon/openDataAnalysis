@@ -93,6 +93,7 @@ func TestSourceConnectorConstructorsRejectMissingDependencies(t *testing.T) {
 	for name, construct := range map[string]func(){
 		"postgres":     func() { NewPostgresConnector(nil) },
 		"mysql":        func() { NewMySQLConnector(nil) },
+		"clickhouse":   func() { NewClickHouseConnector(nil) },
 		"file sources": func() { NewFileUploadConnector(nil, &FileService{}) },
 		"file service": func() { NewFileUploadConnector(&SourceService{}, nil) },
 	} {

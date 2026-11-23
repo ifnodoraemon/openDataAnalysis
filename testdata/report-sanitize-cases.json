@@ -88,7 +88,7 @@
     },
     {
       "name": "external anchors get rel and target",
-      "input": "<html><body><a href=\"/report/x\">l</a></body></html>",
+      "input": "<html><body><a href=\"https://example.com/report/x\">l</a></body></html>",
       "must_contain": ["rel=\"noopener noreferrer\"", "target=\"_blank\""],
       "must_not_contain": []
     },
@@ -97,6 +97,30 @@
       "input": "<html><head><base href=\"https://evil.example/\"></head><body><p>t</p></body></html>",
       "must_contain": ["<p>t</p>"],
       "must_not_contain": ["evil.example"]
+    },
+    {
+      "name": "style mXSS via comment and url() breakout is neutralized",
+      "input": "<html><head><style>/*</url(sTyLe><img src=x onerror=alert(1)>*/</style></head><body><p>ok</p></body></html>",
+      "must_contain": ["<p>ok</p>"],
+      "must_not_contain": ["</sTyLe", "<img", "onerror", "alert(1)"]
+    },
+    {
+      "name": "style mXSS via url() creating mixed-case closing tag is neutralized",
+      "input": "<html><head><style></url(x)sTyLe><img src=x onerror=alert(1)></style></head><body><p>ok</p></body></html>",
+      "must_contain": ["<p>ok</p>"],
+      "must_not_contain": ["</sTyLe"]
+    },
+    {
+      "name": "style url() obfuscated by CSS comments or escapes is stripped",
+      "input": "<html><head><style>.a{background:u/*x*/rl('https://evil.example/a.png');color:red}.b{background:\\75rl('https://evil.example/b.png')}</style></head><body></body></html>",
+      "must_contain": ["color:red"],
+      "must_not_contain": ["url(", "evil.example"]
+    },
+    {
+      "name": "meta viewport content survives while non-meta content is stripped",
+      "input": "<html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"></head><body><div content=\"evil\">ok</div></body></html>",
+      "must_contain": ["width=device-width", "ok"],
+      "must_not_contain": ["content=\"evil\""]
     }
   ]
 }

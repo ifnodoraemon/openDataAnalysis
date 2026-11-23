@@ -266,3 +266,44 @@ func TestValidCaptureMode(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCIDRList(t *testing.T) {
+	t.Parallel()
+
+	if got := parseCIDRList("SOURCE_ALLOWED_CIDRS", ""); len(got) != 0 {
+		t.Fatalf("expected empty CIDR list for empty input, got %v", got)
+	}
+	got := parseCIDRList("SOURCE_ALLOWED_CIDRS", "10.0.0.0/8,192.168.1.0/24,fd00::/8")
+	if len(got) != 3 {
+		t.Fatalf("expected 3 CIDRs, got %d", len(got))
+	}
+	for _, invalid := range []string{" ", "10.0.0.0/8,", " 10.0.0.0/8", "not-a-cidr"} {
+		invalid := invalid
+		t.Run("invalid="+invalid, func(t *testing.T) {
+			t.Parallel()
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("expected panic for invalid CIDR input %q", invalid)
+				}
+			}()
+			_ = parseCIDRList("SOURCE_ALLOWED_CIDRS", invalid)
+		})
+	}
+}
+
+func TestLoadSourceAllowedCIDRs(t *testing.T) {
+	previous := Cfg
+	defer func() { Cfg = previous }()
+
+	t.Setenv("SOURCE_ALLOWED_CIDRS", "10.0.0.0/8,172.16.0.0/12")
+	Load()
+	if len(Cfg.SourceAllowedCIDRs) != 2 {
+		t.Fatalf("expected 2 SourceAllowedCIDRs, got %d", len(Cfg.SourceAllowedCIDRs))
+	}
+
+	t.Setenv("SOURCE_ALLOWED_CIDRS", "")
+	Load()
+	if len(Cfg.SourceAllowedCIDRs) != 0 {
+		t.Fatalf("expected 0 SourceAllowedCIDRs when empty, got %d", len(Cfg.SourceAllowedCIDRs))
+	}
+}

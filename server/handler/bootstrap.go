@@ -9,6 +9,20 @@ import (
 
 func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 	identity, _ := auth.FromContext(r.Context())
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
+
+	limit, offset, err := parsePaginationParams(r, "limit", "offset")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	runLimit, runOffset, err := parsePaginationParams(r, "run_limit", "run_offset")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	workspaces, err := workspaceRepo.ListByUser(r.Context(), identity.UserID)
 	if err != nil {
@@ -37,7 +51,7 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		"workspaces": respWorkspaces,
 	}
 
-	sessions, err := sessionRepo.ListByUserWorkspace(r.Context(), identity.UserID, identity.WorkspaceID, 20)
+	sessions, sessionsHasMore, err := sessionRepo.ListByUserWorkspacePaged(r.Context(), identity.UserID, identity.WorkspaceID, limit, offset)
 	if err != nil {
 		log.Printf("bootstrap: list sessions error workspace_id=%s user_id=%s err=%v", identity.WorkspaceID, identity.UserID, err)
 		http.Error(w, "获取会话历史失败", http.StatusInternalServerError)
@@ -48,6 +62,9 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		respSessions = append(respSessions, serializeSession(session))
 	}
 	resp["sessions"] = respSessions
+	resp["has_more"] = sessionsHasMore
+	resp["sessions_has_more"] = sessionsHasMore
+	resp["runs_has_more"] = false
 
 	if len(sessions) > 0 {
 		latestSession := sessions[0]
@@ -57,7 +74,7 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "恢复中断任务失败", http.StatusInternalServerError)
 			return
 		}
-		runs, err := runRepo.ListBySession(r.Context(), latestSession.ID, 20)
+		runs, runsHasMore, err := runRepo.ListBySessionPaged(r.Context(), latestSession.ID, runLimit, runOffset)
 		if err != nil {
 			log.Printf("bootstrap: list runs error session_id=%s err=%v", latestSession.ID, err)
 			http.Error(w, "获取任务历史失败", http.StatusInternalServerError)
@@ -70,6 +87,7 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp["runs"] = serializedRuns
+		resp["runs_has_more"] = runsHasMore
 
 		if err := attachRuntimeState(r.Context(), resp, identity.WorkspaceID, identity.UserID, latestSession.ID); err != nil {
 			log.Printf("bootstrap: load runtime state error session_id=%s err=%v", latestSession.ID, err)
@@ -85,7 +103,7 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		resp["sessionSources"] = sources
 
-	} else {
+	} else if offset == 0 {
 		session, createErr := ensureSession(r.Context(), identity)
 		if createErr != nil {
 			log.Printf("bootstrap: create session error workspace_id=%s err=%v", identity.WorkspaceID, createErr)
@@ -104,6 +122,9 @@ func BootstrapHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			resp["sessionSources"] = []interface{}{}
 		}
+	} else {
+		resp["runs"] = []map[string]interface{}{}
+		resp["sessionSources"] = []interface{}{}
 	}
 
 	writeJSON(w, http.StatusOK, resp)

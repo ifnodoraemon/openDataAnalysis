@@ -526,3 +526,23 @@ func TestForRequestRecordsDeliveryKind(t *testing.T) {
 		t.Fatalf("dirty delivery not counted: %v -> %v", dirtyBefore, got)
 	}
 }
+
+func TestForRequestTreatsLayoutOrTitleChangeAsFullDirty(t *testing.T) {
+	coordinator := NewReportViewCoordinator(&fakeReportViewBuilder{}, "http://client/", time.Second)
+	defer coordinator.Close()
+
+	first := viewWithHashes(t, 1, map[string]string{"b1": "h1", "b2": "h2"})
+	first.LayoutHash = "layout-v1"
+	publish(coordinator, first)
+	if delivered := coordinator.ForRequest(); len(delivered.Slices) != 2 {
+		t.Fatalf("expected full first delivery, got %d slices", len(delivered.Slices))
+	}
+
+	second := viewWithHashes(t, 2, map[string]string{"b1": "h1", "b2": "h2"})
+	second.LayoutHash = "layout-v2"
+	publish(coordinator, second)
+	delivered := coordinator.ForRequest()
+	if len(delivered.Slices) != 2 || len(delivered.UnchangedBlocks) != 0 {
+		t.Fatalf("expected all slices when LayoutHash changed, got slices=%d unchanged=%v", len(delivered.Slices), delivered.UnchangedBlocks)
+	}
+}

@@ -69,7 +69,7 @@
         class="source-tag"
       >
         <span class="tag-icon">🔗</span>
-        <span class="tag-name">{{ src.analysis_table_name }}</span>
+        <span class="tag-name">{{ sessionSourceTagLabel(src) }}</span>
         <span class="source-meta" v-if="src.row_count"
           >({{ src.row_count }} 行)</span
         >
@@ -110,8 +110,10 @@
         <button
           v-for="option in requestOptions"
           :key="option.id"
+          type="button"
           class="request-option-btn"
           :class="{ selected: selectedOptionIds.includes(option.id) }"
+          :aria-pressed="selectedOptionIds.includes(option.id)"
           @click="toggleOption(option.id)"
         >
           <span>{{ option.label }}</span>
@@ -139,7 +141,9 @@
           >
             <span class="btn-icon">📁</span>
             <span class="btn-label" v-if="!isUploading">上传文件</span>
-            <span class="btn-label" v-else>上传中...</span>
+            <span class="btn-label" v-else>{{
+              uploadProgressLabel
+            }}</span>
             <input
               type="file"
               accept=".csv,.xlsx"
@@ -151,8 +155,19 @@
           </label>
 
           <button
+            v-if="isUploading"
+            type="button"
+            class="action-icon-btn cancel-upload-btn"
+            @click="dataSourceStore.cancelUpload()"
+            title="取消当前上传"
+          >
+            <span>取消上传</span>
+          </button>
+
+          <button
+            type="button"
             class="action-icon-btn"
-            @click="showSourcesDrawer = true"
+            @click="dataSourceStore.openModal()"
             title="关联数据源"
           >
             <span class="btn-icon">🔗</span>
@@ -162,28 +177,49 @@
 
         <div class="right-tools">
           <button
-            v-if="!inputDisabled || isWaitingUserInput"
+            v-if="canSkip"
+            type="button"
+            class="stop-btn skip-btn"
+            @click="handleSkip"
+            title="跳过这个问题，让智能体继续"
+          >
+            跳过
+          </button>
+          <button
+            v-if="isWaitingUserInput"
+            type="button"
+            class="stop-btn abandon-btn"
+            @click="handleStop"
+            title="放弃本次提问，结束该任务"
+          >
+            ✕ 放弃提问
+          </button>
+          <button
+            v-if="isRunning && !isWaitingUserInput"
+            type="button"
+            class="stop-btn"
+            @click="handleStop"
+          >
+            ■ 中断分析
+          </button>
+          <button
+            type="button"
             class="send-submit-btn"
             @click="handleSend"
-            :disabled="!input.trim() && selectedOptionIds.length === 0"
+            :disabled="isUploading || !canSubmit"
           >
-            <span>{{ isWaitingUserInput ? "提交回复" : "发送分析" }}</span>
+            <span>{{
+              isWaitingUserInput
+                ? "提交回复"
+                : isRunning
+                  ? "补充说明"
+                  : "发送分析"
+            }}</span>
             <span class="shortcut-hint">⏎</span>
-          </button>
-          <button v-else-if="isRunning" class="stop-btn" @click="handleStop">
-            ■ 中断分析
           </button>
         </div>
       </div>
     </div>
-
-    <DataSourceModal
-      :open="showSourcesDrawer"
-      :sessionId="store.sessionId"
-      :sessionSources="dataSourceStore.sessionSources"
-      :workspaceDataSources="dataSourceStore.workspaceDataSources"
-      @close="showSourcesDrawer = false"
-    />
   </div>
 </template>
 
@@ -192,7 +228,7 @@ import { ref, computed, watch } from "vue";
 import { useAgentTransport } from "../../composables/useAgentTransport.js";
 import { useAgentStore } from "../../stores/agent.js";
 import { useDataSourceStore } from "../../stores/datasource.js";
-import DataSourceModal from "../datasource/DataSourceModal.vue";
+import { inputSuggestion } from "../agent/inputSuggestion.js";
 
 const { sendMessage, stop, ensureSession } = useAgentTransport();
 const store = useAgentStore();
@@ -213,9 +249,34 @@ watch(
     store.agentHandoff = null;
   },
 );
+
+// Frame card click fills the input with the card's description text.
+watch(
+  inputSuggestion,
+  (text) => {
+    if (!text) return;
+    input.value = text;
+    inputSuggestion.value = null;
+  },
+);
 const isFocused = ref(false);
 const isUploading = ref(false);
-const showSourcesDrawer = ref(false);
+
+function sessionSourceTagLabel(src) {
+  if (!src) return "";
+  if (src.mode === "live" && src.upstream_object) {
+    return src.upstream_schema
+      ? `${src.upstream_schema}.${src.upstream_object}`
+      : src.upstream_object;
+  }
+  return src.analysis_table_name || src.display_name || "";
+}
+
+const uploadProgressLabel = computed(() => {
+  const p = dataSourceStore.uploadProgress;
+  if (!p?.active) return "上传中...";
+  return p.percent > 0 ? `上传中 ${p.percent}%` : "上传中...";
+});
 
 const isRunning = computed(() => store.isRunning);
 const reportQuote = computed(() => store.reportQuote);
@@ -224,13 +285,27 @@ const activeRun = computed(() => store.getRun(store.activeRunId) || null);
 const isWaitingUserInput = computed(
   () => activeRun.value?.status === "waiting_user_input",
 );
-const inputDisabled = computed(
-  () => isRunning.value && !isWaitingUserInput.value,
-);
+// A running task accepts supplements, so the composer stays usable: the
+// message is queued for the engine's next step instead of starting a new run.
+// When allow_custom is false and options exist, disable the text area to
+// guide users toward the provided options.
+const isCustomDisabled = computed(() => {
+  if (!isWaitingUserInput.value) return false;
+  const request = userInputRequestMessage.value;
+  if (!request) return false;
+  return request.allow_custom === false && requestOptions.value.length > 0;
+});
+
+const inputDisabled = computed(() => isUploading.value || isCustomDisabled.value);
 
 const inputPlaceholder = computed(() => {
-  if (isWaitingUserInput.value)
+  if (isWaitingUserInput.value) {
+    if (pendingAuthorization.value) return "请选择「批准」或「拒绝」后提交...";
+    if (isCustomDisabled.value) return "请从上方选项中选择";
     return "请直接在此回复，或选择上方卡片中的选项...";
+  }
+  if (isRunning.value)
+    return "任务运行中，可补充说明或纠正口径（将在下一步生效）...";
   if (reportQuote.value) return "说明希望如何修改引用区域...";
   return "输入目标、上下文、约束或完成标准 (按 Enter 发送)...";
 });
@@ -281,17 +356,55 @@ function toggleOption(id) {
   }
 }
 
+// An authorization question is answered by exactly one approve/reject option;
+// the client turns that selection into the exact JSON decision the runtime
+// verifies. Free text alone cannot be a valid answer, so it is not submittable.
+const pendingAuthorization = computed(
+  () => userInputRequestMessage.value?.authorization || null,
+);
+
+const canSubmit = computed(() => {
+  const request = userInputRequestMessage.value;
+  if (!isWaitingUserInput.value || !request) {
+    return Boolean(input.value.trim()) || selectedOptionIds.value.length > 0;
+  }
+  if (request.authorization) return selectedOptionIds.value.length === 1;
+  if (requestOptions.value.length > 0) {
+    if (selectedOptionIds.value.length > 0) return true;
+    // Text alone is only a valid answer when the question accepts custom input.
+    return request.allow_custom === true && Boolean(input.value.trim());
+  }
+  return Boolean(input.value.trim());
+});
+
+// Only a question the model declared optional may be skipped.
+const canSkip = computed(
+  () =>
+    isWaitingUserInput.value &&
+    userInputRequestMessage.value?.required === false,
+);
+
+async function handleSkip() {
+  const request = userInputRequestMessage.value;
+  if (!request || request.required !== false) return;
+  const sent = await sendMessage("跳过此问题", {
+    payloadContent: JSON.stringify({ response_type: "skip" }),
+  });
+  if (sent) {
+    input.value = "";
+    selectedOptionIds.value = [];
+    store.clearReportQuote();
+  }
+}
+
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 
-// FIFO queues: batch uploads can yield several multi-sheet/needs-agent
-// files at once, and a single-slot ref would strand every earlier file's
-// picker. The template renders the queue head via the computed aliases.
-// NOTE: InputBar.vue and DataSourceModal.vue implement the same
-// pending-worksheet/agent handoff contract; keep them in sync.
-const pendingWorksheets = ref([]);
-const pendingAgents = ref([]);
-const pendingWorksheet = computed(() => pendingWorksheets.value[0] || null);
-const pendingAgent = computed(() => pendingAgents.value[0] || null);
+// Shared FIFO queues stored on dataSourceStore so DataSourceModal and InputBar
+// stay synchronized even when the modal is closed and reopened.
+const pendingWorksheet = computed(
+  () => dataSourceStore.pendingWorksheets[0] || null,
+);
+const pendingAgent = computed(() => dataSourceStore.pendingAgents[0] || null);
 const isImportingSheet = ref(false);
 
 function handoffToAgent(pending) {
@@ -300,20 +413,15 @@ function handoffToAgent(pending) {
     sourceId: pending.sourceId,
     filename: pending.filename,
   };
-  pendingWorksheets.value = pendingWorksheets.value.filter(
-    (p) => p.sourceId !== pending.sourceId,
-  );
-  pendingAgents.value = pendingAgents.value.filter(
-    (p) => p.sourceId !== pending.sourceId,
-  );
+  dataSourceStore.removePendingBySourceId(pending.sourceId);
 }
 
 function dismissPendingWorksheet() {
-  pendingWorksheets.value.shift();
+  dataSourceStore.shiftPendingWorksheet();
 }
 
 function dismissPendingAgent() {
-  pendingAgents.value.shift();
+  dataSourceStore.shiftPendingAgent();
 }
 
 async function pickWorksheet(sheet) {
@@ -332,12 +440,12 @@ async function pickWorksheet(sheet) {
       throw new Error(result.error || "导入失败");
     }
     if (result?.ingest_status === "needs_agent") {
-      pendingAgents.value.push({
+      dataSourceStore.enqueuePendingAgent({
         sourceId: pending.sourceId,
         filename: pending.filename,
         reason: result.import_error || "结构较复杂",
       });
-      pendingWorksheets.value.shift();
+      dataSourceStore.shiftPendingWorksheet();
       return;
     }
     if (result?.ingest_status !== "success") {
@@ -349,7 +457,7 @@ async function pickWorksheet(sheet) {
       type: "user",
       content: `📎 已导入工作表「${sheet}」（${pending.filename}）`,
     });
-    pendingWorksheets.value.shift();
+    dataSourceStore.shiftPendingWorksheet();
     // importFromSource refreshes session sources on its success path; no
     // second identical GET is needed here.
   } catch (err) {
@@ -388,24 +496,9 @@ async function handleFile(e) {
 
     for (const file of uploadableFiles) {
       try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const res = await fetch(
-          `/api/upload?session_id=${encodeURIComponent(sessionId)}`,
-          {
-            method: "POST",
-            headers: store.token
-              ? { Authorization: `Bearer ${store.token}` }
-              : {},
-            body: formData,
-          },
-        );
-        if (!res.ok) {
-          throw new Error(await res.text());
-        }
-        const data = await res.json();
+        const data = await dataSourceStore.uploadFile(sessionId, file);
         if (data?.ingest_status === "worksheet_selection_required") {
-          pendingWorksheets.value.push({
+          dataSourceStore.enqueuePendingWorksheet({
             sourceId: data.source_id,
             sessionId,
             filename: file.name,
@@ -418,7 +511,7 @@ async function handleFile(e) {
           continue;
         }
         if (data?.ingest_status === "needs_agent") {
-          pendingAgents.value.push({
+          dataSourceStore.enqueuePendingAgent({
             sourceId: data.source_id,
             filename: file.name,
             reason: data.import_error || "结构较复杂",
@@ -459,24 +552,45 @@ async function handleFile(e) {
 async function handleSend() {
   // Allow sending if there's text OR selected options
   if (!input.value.trim() && selectedOptionIds.value.length === 0) return;
-  if (isRunning.value && !isWaitingUserInput.value) return;
-
-  let payloadContent = input.value.trim();
-
-  // When answering a user_request_input with options selected
+  // An authorization answer is the selected option, never free text.
   if (
     isWaitingUserInput.value &&
-    requestOptions.value.length > 0 &&
-    selectedOptionIds.value.length > 0
-  ) {
+    pendingAuthorization.value &&
+    selectedOptionIds.value.length !== 1
+  )
+    return;
+
+  const request = userInputRequestMessage.value;
+  const typedText = input.value.trim();
+  let payloadContent = typedText;
+  let wireResponse = payloadContent;
+
+  if (isWaitingUserInput.value && request) {
     const selectedOpts = requestOptions.value.filter((o) =>
       selectedOptionIds.value.includes(o.id),
     );
     const labels = selectedOpts.map((o) => `"${o.label}"`).join("、");
-    const displayText = `选择：${labels}`;
-    payloadContent = payloadContent
-      ? `${displayText}\n${payloadContent}`
-      : displayText;
+    if (pendingAuthorization.value) {
+      // Authorization is answered by exactly one selected decision.
+      payloadContent = `选择：${labels}`;
+    } else if (requestOptions.value.length > 0) {
+      // Option questions are answered with the structured selection the runtime
+      // validates against the offered options; custom text is only included
+      // when the question allows it.
+      const allowCustom = request.allow_custom === true;
+      const custom = allowCustom ? typedText : "";
+      payloadContent = labels ? `选择：${labels}` : "";
+      if (custom) {
+        payloadContent = payloadContent
+          ? `${payloadContent}\n${custom}`
+          : custom;
+      }
+      wireResponse = JSON.stringify({
+        response_type: "selection",
+        selected_option_ids: selectedOptionIds.value.slice(),
+        custom_response: custom,
+      });
+    }
   }
 
   if (!payloadContent) return;
@@ -509,8 +623,6 @@ async function handleSend() {
       }
     : null;
 
-  const request = userInputRequestMessage.value;
-  let wireResponse = payloadContent;
   if (
     isWaitingUserInput.value &&
     request?.authorization &&
@@ -732,6 +844,23 @@ function formatSize(bytes) {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.right-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.abandon-btn {
+  white-space: nowrap;
+}
+
+.skip-btn {
+  color: var(--text-sub);
+  background: transparent;
+  border-color: rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
 }
 
 .action-icon-btn {

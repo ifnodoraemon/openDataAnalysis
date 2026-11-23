@@ -10,6 +10,7 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/data"
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 	"github.com/ifnodoraemon/openDataAnalysis/metadata"
+	"github.com/ifnodoraemon/openDataAnalysis/repository"
 	sqliterepo "github.com/ifnodoraemon/openDataAnalysis/repository/sqlite"
 )
 
@@ -173,9 +174,11 @@ func TestConfirmProfileRejectsInvalidPatchJSON(t *testing.T) {
 	profile := &domain.SemanticProfile{
 		ID:          "sp_1",
 		SessionID:   "s_1",
+		SourceID:    "ds_1",
 		ProfileJSON: `{}`,
 	}
 	service := &SourceService{
+		DataSourceRepo:           &fakeDataSourceRepo{sources: map[string]*domain.DataSource{"ds_1": {ID: "ds_1", WorkspaceID: "ws_1"}}},
 		SemanticProfileRepo:      &fakeSemanticProfileRepo{profile: profile},
 		SemanticConfirmationRepo: &fakeSemanticConfirmationRepo{},
 	}
@@ -200,6 +203,7 @@ func TestWorkspaceConfirmationPersistsReusableSemanticAssets(t *testing.T) {
 	assetRepo := &fakeSemanticAssetRepo{}
 	auditRepo := &fakeAuditEventRepo{}
 	service := &SourceService{
+		DataSourceRepo:           &fakeDataSourceRepo{sources: map[string]*domain.DataSource{"ds_1": {ID: "ds_1", WorkspaceID: "ws_1"}}},
 		SemanticProfileRepo:      &fakeSemanticProfileRepo{profile: profile},
 		SemanticConfirmationRepo: &fakeSemanticConfirmationRepo{},
 		SemanticAssetRepo:        assetRepo,
@@ -464,6 +468,26 @@ func (r *fakeSemanticAssetRepo) ListBySchema(ctx context.Context, workspaceID, s
 	return out, nil
 }
 
+func (r *fakeSemanticAssetRepo) GetByID(ctx context.Context, assetID string) (*domain.SemanticAsset, error) {
+	for _, asset := range r.assets {
+		if asset.ID == assetID {
+			copyAsset := asset
+			return &copyAsset, nil
+		}
+	}
+	return nil, repository.ErrNotFound
+}
+
+func (r *fakeSemanticAssetRepo) Delete(ctx context.Context, workspaceID, assetID string) error {
+	for key, asset := range r.assets {
+		if asset.WorkspaceID == workspaceID && asset.ID == assetID {
+			delete(r.assets, key)
+			return nil
+		}
+	}
+	return repository.ErrNotFound
+}
+
 type fakeAuditEventRepo struct {
 	events []domain.AuditEvent
 }
@@ -481,4 +505,657 @@ func (r *fakeAuditEventRepo) ListByWorkspace(ctx context.Context, workspaceID st
 		}
 	}
 	return out, nil
+}
+
+type fakeDataSourceRepo struct {
+	sources map[string]*domain.DataSource
+}
+
+func (r *fakeDataSourceRepo) Create(ctx context.Context, ds *domain.DataSource) error {
+	if r.sources == nil {
+		r.sources = map[string]*domain.DataSource{}
+	}
+	cp := *ds
+	r.sources[ds.ID] = &cp
+	return nil
+}
+
+func (r *fakeDataSourceRepo) GetByID(ctx context.Context, id string) (*domain.DataSource, error) {
+	if ds, ok := r.sources[id]; ok {
+		cp := *ds
+		return &cp, nil
+	}
+	return nil, errors.New("data source not found")
+}
+
+func (r *fakeDataSourceRepo) GetByFileID(ctx context.Context, fileID string) (*domain.DataSource, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) GetByFileIDForSession(ctx context.Context, fileID, sessionID string) (*domain.DataSource, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) ListByWorkspace(ctx context.Context, workspaceID string) ([]domain.DataSource, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) ListForSession(ctx context.Context, workspaceID, sessionID string) ([]domain.DataSource, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) Update(ctx context.Context, ds *domain.DataSource) error {
+	return errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) UpdateStatus(ctx context.Context, id string, status domain.SourceStatus) error {
+	return errors.New("not implemented")
+}
+
+func (r *fakeDataSourceRepo) Delete(ctx context.Context, id string) error {
+	delete(r.sources, id)
+	return nil
+}
+
+func TestConfirmProfileRejectsCrossWorkspaceProfile(t *testing.T) {
+	t.Parallel()
+
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DB.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_owner", "Owner WS", "ws-owner", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace 1: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_attacker", "Attacker WS", "ws-attacker", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace 2: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_owner", "ws_owner", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_owner", WorkspaceID: "ws_owner", Name: "Owner Source",
+		SourceType: domain.SourceTypePostgresConnection, Status: domain.SourceStatusActive,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed data source: %v", err)
+	}
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	if err := snapRepo.Create(ctx, &domain.SourceSnapshot{
+		ID: "snap_1", SessionID: "s_owner", SourceID: "ds_owner",
+		UpstreamKind: "postgres_connection", AnalysisTableName: "tbl_1",
+		Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact,
+		Mode: domain.SnapshotModeLive,
+	}); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		sqliterepo.NewSessionSourceBindingRepository(store.DB),
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	svc.SetTxManager(sqliterepo.NewTxManager(store.DB))
+
+	profile, err := svc.CreateSemanticProfile(ctx, "s_owner", "ds_owner", "snap_1", "tbl_1", "sig_1", ProfiledFacts{
+		Schema:      &data.SchemaInfo{TableName: "tbl_1"},
+		ProfileMode: string(domain.ProfileModeExact),
+	})
+	if err != nil {
+		t.Fatalf("create profile: %v", err)
+	}
+
+	// Cross-workspace confirmation with empty sessionID (workspace-level attempt) must be rejected.
+	if _, _, err := svc.ConfirmProfile(ctx, profile.ID, "ws_attacker", "", "u_1", "workspace", `{"annotations":{"k":"v"}}`, "", domain.ConfirmationProvenanceAuthenticatedRequest); err == nil || !strings.Contains(err.Error(), "does not belong to workspace") {
+		t.Fatalf("expected cross-workspace IDOR error, got %v", err)
+	}
+
+	reloaded, err := svc.SemanticProfileRepo.GetByID(ctx, profile.ID)
+	if err != nil {
+		t.Fatalf("reload profile: %v", err)
+	}
+	if reloaded.ProfileStatus != domain.ProfileStatusProfiled {
+		t.Fatalf("expected profile status unchanged, got %q", reloaded.ProfileStatus)
+	}
+	assets, err := svc.SemanticAssetRepo.ListByWorkspace(ctx, "ws_attacker")
+	if err != nil {
+		t.Fatalf("list attacker assets: %v", err)
+	}
+	if len(assets) != 0 {
+		t.Fatalf("expected zero assets in attacker workspace, got %#v", assets)
+	}
+}
+
+func TestConfirmProfileRollsBackOnAuditFailure(t *testing.T) {
+	t.Parallel()
+
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DB.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "WS", "ws", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_1", "ws_1", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_1", WorkspaceID: "ws_1", Name: "Source",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed data source: %v", err)
+	}
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	if err := snapRepo.Create(ctx, &domain.SourceSnapshot{
+		ID: "snap_1", SessionID: "s_1", SourceID: "ds_1",
+		UpstreamKind: "file_upload", AnalysisTableName: "tbl_1",
+		Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact,
+		Mode: domain.SnapshotModeImported,
+	}); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		sqliterepo.NewSessionSourceBindingRepository(store.DB),
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	svc.SetTxManager(sqliterepo.NewTxManager(store.DB))
+
+	profile, err := svc.CreateSemanticProfile(ctx, "s_1", "ds_1", "snap_1", "tbl_1", "sig_1", ProfiledFacts{
+		Schema:      &data.SchemaInfo{TableName: "tbl_1"},
+		ProfileMode: string(domain.ProfileModeExact),
+	})
+	if err != nil {
+		t.Fatalf("create profile: %v", err)
+	}
+
+	// Inject a trigger to fail audit_events insertion inside the transaction.
+	if _, err := store.DB.Exec(`CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'audit failure'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, _, err := svc.ConfirmProfile(ctx, profile.ID, "ws_1", "s_1", "u_1", "workspace", `{"annotations":{"k":"v"}}`, "", domain.ConfirmationProvenanceAuthenticatedRequest); err == nil {
+		t.Fatal("expected audit failure to fail ConfirmProfile")
+	}
+
+	reloaded, err := svc.SemanticProfileRepo.GetByID(ctx, profile.ID)
+	if err != nil {
+		t.Fatalf("reload profile: %v", err)
+	}
+	if reloaded.ProfileStatus != domain.ProfileStatusProfiled {
+		t.Fatalf("expected profile status rolled back to profiled, got %q", reloaded.ProfileStatus)
+	}
+	confs, err := svc.SemanticConfirmationRepo.ListByProfile(ctx, profile.ID)
+	if err != nil {
+		t.Fatalf("list confirmations: %v", err)
+	}
+	if len(confs) != 0 {
+		t.Fatalf("expected confirmations rolled back, got %#v", confs)
+	}
+	assets, err := svc.SemanticAssetRepo.ListByWorkspace(ctx, "ws_1")
+	if err != nil {
+		t.Fatalf("list assets: %v", err)
+	}
+	if len(assets) != 0 {
+		t.Fatalf("expected semantic assets rolled back, got %#v", assets)
+	}
+}
+
+func TestGetSessionSourcesDoesNotReturnPartialResultsOnError(t *testing.T) {
+	t.Parallel()
+
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DB.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "WS", "ws", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_1", "ws_1", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_1", WorkspaceID: "ws_1", Name: "Good",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed ds_1: %v", err)
+	}
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_2", WorkspaceID: "ws_1", Name: "Broken",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed ds_2: %v", err)
+	}
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	if err := snapRepo.Create(ctx, &domain.SourceSnapshot{
+		ID: "snap_1", SessionID: "s_1", SourceID: "ds_1",
+		UpstreamKind: "file_upload", AnalysisTableName: "tbl_1",
+		Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact,
+		Mode: domain.SnapshotModeImported,
+	}); err != nil {
+		t.Fatalf("seed snap_1: %v", err)
+	}
+	bindingRepo := sqliterepo.NewSessionSourceBindingRepository(store.DB)
+	if err := bindingRepo.Upsert(ctx, &domain.SessionSourceBinding{
+		SessionID: "s_1", SourceID: "ds_1", SourceObjectKey: "k_1", ActiveSnapshotID: "snap_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed binding 1: %v", err)
+	}
+	if err := bindingRepo.Upsert(ctx, &domain.SessionSourceBinding{
+		SessionID: "s_1", SourceID: "ds_2", SourceObjectKey: "k_2", ActiveSnapshotID: "snap_missing", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed binding 2: %v", err)
+	}
+
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		bindingRepo,
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	summaries, err := svc.GetSessionSources(ctx, "s_1")
+	if err == nil {
+		t.Fatal("expected GetSessionSources to fail on missing snapshot")
+	}
+	if summaries != nil {
+		t.Fatalf("expected nil summaries on error, got %#v", summaries)
+	}
+}
+
+func TestRemoveSessionSourceCommitsMetadataBeforeDroppingTable(t *testing.T) {
+	t.Parallel()
+
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DB.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "WS", "ws", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_1", "ws_1", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_1", WorkspaceID: "ws_1", Name: "Source",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed ds: %v", err)
+	}
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	if err := snapRepo.Create(ctx, &domain.SourceSnapshot{
+		ID: "snap_1", SessionID: "s_1", SourceID: "ds_1",
+		UpstreamKind: "file_upload", AnalysisTableName: "tbl_1",
+		Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact,
+		Mode: domain.SnapshotModeImported,
+	}); err != nil {
+		t.Fatalf("seed snap: %v", err)
+	}
+	objKey := SourceObjectKey("ds_1", "file_upload", "", "")
+	bindingRepo := sqliterepo.NewSessionSourceBindingRepository(store.DB)
+	if err := bindingRepo.Upsert(ctx, &domain.SessionSourceBinding{
+		SessionID: "s_1", SourceID: "ds_1", SourceObjectKey: objKey, ActiveSnapshotID: "snap_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed binding: %v", err)
+	}
+
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		bindingRepo,
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	svc.SetTxManager(sqliterepo.NewTxManager(store.DB))
+
+	dropped := false
+	err = svc.RemoveSessionSource(ctx, "s_1", "ds_1", objKey, func(table SourceRuntimeTable) error {
+		dropped = true
+		if _, lookupErr := bindingRepo.GetBySessionSourceObject(ctx, "s_1", "ds_1", objKey); !errors.Is(lookupErr, repository.ErrNotFound) {
+			t.Fatalf("expected metadata deleted and committed before dropping table, got lookupErr=%v", lookupErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RemoveSessionSource failed: %v", err)
+	}
+	if !dropped {
+		t.Fatal("expected dropRuntimeTable to be called")
+	}
+}
+
+func TestCreateConfiguredSourceRollsBackOnConfigFailure(t *testing.T) {
+	t.Parallel()
+
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DB.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "WS", "ws", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`CREATE TRIGGER fail_source_config_insert BEFORE INSERT ON source_configs BEGIN SELECT RAISE(ABORT, 'config failure'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		sqliterepo.NewSourceSnapshotRepository(store.DB),
+		sqliterepo.NewSessionSourceBindingRepository(store.DB),
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	svc.SetTxManager(sqliterepo.NewTxManager(store.DB))
+
+	_, err = svc.CreateConfiguredSource(ctx, "ws_1", "PG", "u_1", domain.SourceTypePostgresConnection, &domain.SourceConfig{
+		ConfigJSON:           "{}",
+		CredentialCiphertext: []byte("cipher"),
+	})
+	if err == nil {
+		t.Fatal("expected CreateConfiguredSource to fail")
+	}
+	all, err := dsRepo.ListByWorkspace(ctx, "ws_1")
+	if err != nil {
+		t.Fatalf("list workspace sources: %v", err)
+	}
+	if len(all) != 0 {
+		t.Fatalf("expected data source rolled back on config failure, got %#v", all)
+	}
+}
+
+func TestListPendingFileSourcesPopulatesStructureErrorAndProbe(t *testing.T) {
+	ctx := context.Background()
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	defer store.DB.Close()
+
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "Workspace", "workspace", "u_1", now, now); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_1", "ws_1", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	fileRepo := sqliterepo.NewFileRepository(store.DB)
+	for _, f := range []domain.File{
+		{ID: "file_xlsx", WorkspaceID: "ws_1", UploadedBy: "u_1", DisplayName: "report.xlsx", Purpose: domain.FilePurposeSource, ContentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", SizeBytes: 2048, StorageProvider: "local", StorageKey: "k1", Checksum: "sha1", Status: domain.FileStatusReady, Visibility: domain.FileVisibilityWorkspace, CreatedAt: now, UpdatedAt: now},
+		{ID: "file_dirty", WorkspaceID: "ws_1", UploadedBy: "u_1", DisplayName: "dirty.csv", Purpose: domain.FilePurposeSource, ContentType: "text/csv", SizeBytes: 128, StorageProvider: "local", StorageKey: "k2", Checksum: "sha2", Status: domain.FileStatusReady, Visibility: domain.FileVisibilityWorkspace, CreatedAt: now, UpdatedAt: now},
+	} {
+		fileCopy := f
+		if err := fileRepo.Create(ctx, &fileCopy); err != nil {
+			t.Fatalf("create %s: %v", f.ID, err)
+		}
+	}
+
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	fileXlsxID := "file_xlsx"
+	fileDirtyID := "file_dirty"
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_xlsx", WorkspaceID: "ws_1", SessionID: "s_1", Name: "report.xlsx",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive, FileID: &fileXlsxID,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create ds_xlsx: %v", err)
+	}
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID: "ds_dirty", WorkspaceID: "ws_1", SessionID: "s_1", Name: "dirty.csv",
+		SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive, FileID: &fileDirtyID,
+		CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create ds_dirty: %v", err)
+	}
+
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	errMsg := "CSV row 4 has 7 fields; header has 3"
+	if err := snapRepo.Create(ctx, &domain.SourceSnapshot{
+		ID: "snap_fail", SessionID: "s_1", SourceID: "ds_dirty",
+		UpstreamKind: "file_upload", AnalysisTableName: "tbl_fail",
+		Status: domain.SnapshotStatusFailed, ErrorMessage: &errMsg,
+		ImportedAt: now, ProfileMode: domain.ProfileModePending, Mode: domain.SnapshotModeImported,
+	}); err != nil {
+		t.Fatalf("create failed snapshot: %v", err)
+	}
+
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		sqliterepo.NewSessionSourceBindingRepository(store.DB),
+		sqliterepo.NewSemanticProfileRepository(store.DB),
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		sqliterepo.NewSemanticAssetRepository(store.DB),
+		sqliterepo.NewAuditEventRepository(store.DB),
+	)
+	svc.SetFileProber(func(_ context.Context, _sessionID, _workspaceID, fileID string) (*data.FileStructureProbe, error) {
+		if fileID == "file_xlsx" {
+			return &data.FileStructureProbe{
+				Format:                     "xlsx",
+				SizeBytes:                  2048,
+				Worksheets:                 []string{"Summary", "Detail"},
+				WorksheetSelectionRequired: true,
+				WorksheetPreviews: []data.WorksheetPreview{
+					{Name: "Summary", Columns: []string{"month", "rev"}, RowEstimate: 12},
+				},
+			}, nil
+		}
+		return &data.FileStructureProbe{
+			Format:      "csv",
+			SizeBytes:   128,
+			PreviewRows: [][]string{{"title row"}, {"a", "b", "c"}},
+		}, nil
+	})
+
+	pending, err := svc.ListPendingFileSources(ctx, "ws_1", "s_1")
+	if err != nil {
+		t.Fatalf("ListPendingFileSources: %v", err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending file sources, got %#v", pending)
+	}
+	byID := map[string]PendingFileSource{}
+	for _, p := range pending {
+		byID[p.SourceID] = p
+	}
+	xlsx := byID["ds_xlsx"]
+	if !xlsx.WorksheetSelectionRequired || xlsx.Format != "xlsx" || len(xlsx.Worksheets) != 2 || xlsx.SizeBytes != 2048 {
+		t.Fatalf("unexpected xlsx pending entry: %#v", xlsx)
+	}
+	dirty := byID["ds_dirty"]
+	if dirty.StructureError != errMsg || dirty.Format != "csv" || len(dirty.PreviewRows) != 2 {
+		t.Fatalf("unexpected dirty pending entry: %#v", dirty)
+	}
+}
+
+func TestMatchSemanticAssetsAndDeleteLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store, err := metadata.Open(t.TempDir() + "/metadata.db")
+	if err != nil {
+		t.Fatalf("open metadata: %v", err)
+	}
+	defer store.DB.Close()
+
+	now := time.Now()
+	if _, err := store.DB.Exec(`INSERT INTO users (id,email,name,created_at,updated_at) VALUES (?,?,?,?,?)`, "u_1", "u@example.com", "User", now, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?)`, "ws_1", "Workspace", "workspace", "u_1", now, now); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := store.DB.Exec(`INSERT INTO sessions (id,workspace_id,user_id,title,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?)`, "s_1", "ws_1", "u_1", "", now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	for _, ds := range []domain.DataSource{
+		{ID: "ds_1", WorkspaceID: "ws_1", SessionID: "s_1", Name: "orders_jan.csv", SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive, CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now},
+		{ID: "ds_2", WorkspaceID: "ws_1", SessionID: "s_1", Name: "orders_feb.csv", SourceType: domain.SourceTypeFileUpload, Status: domain.SourceStatusActive, CreatedBy: "u_1", CreatedAt: now, UpdatedAt: now},
+	} {
+		copyDS := ds
+		if err := dsRepo.Create(ctx, &copyDS); err != nil {
+			t.Fatalf("seed ds %s: %v", ds.ID, err)
+		}
+	}
+	snapRepo := sqliterepo.NewSourceSnapshotRepository(store.DB)
+	for _, snap := range []domain.SourceSnapshot{
+		{ID: "snap_1", SessionID: "s_1", SourceID: "ds_1", UpstreamKind: "file_upload", AnalysisTableName: "tbl_jan", Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact, Mode: domain.SnapshotModeImported},
+		{ID: "snap_2", SessionID: "s_1", SourceID: "ds_2", UpstreamKind: "file_upload", AnalysisTableName: "tbl_feb", Status: domain.SnapshotStatusReady, ImportedAt: now, ProfileMode: domain.ProfileModeExact, Mode: domain.SnapshotModeImported},
+	} {
+		copySnap := snap
+		if err := snapRepo.Create(ctx, &copySnap); err != nil {
+			t.Fatalf("seed snap %s: %v", snap.ID, err)
+		}
+	}
+	profRepo := sqliterepo.NewSemanticProfileRepository(store.DB)
+	prof1 := &domain.SemanticProfile{
+		ID: "sp_jan", SessionID: "s_1", SourceID: "ds_1", SnapshotID: "snap_1",
+		AnalysisTableName: "tbl_jan", SchemaSignature: "sig_jan", ProfileStatus: domain.ProfileStatusConfirmed,
+		ProfileJSON: `{"schema":{"columns":[{"name":"channel"},{"name":"spend"},{"name":"month"}]}}`,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	prof2 := &domain.SemanticProfile{
+		ID: "sp_feb", SessionID: "s_1", SourceID: "ds_2", SnapshotID: "snap_2",
+		AnalysisTableName: "tbl_feb", SchemaSignature: "sig_feb", ProfileStatus: domain.ProfileStatusProfiled,
+		ProfileJSON: `{"schema":{"columns":[{"name":"Channel"},{"name":"Spend"},{"name":"month"},{"name":"region"}]}}`,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	profLowOverlap := &domain.SemanticProfile{
+		ID: "sp_wide", SessionID: "s_1", SourceID: "ds_2", SnapshotID: "snap_2",
+		AnalysisTableName: "tbl_wide", SchemaSignature: "sig_wide", ProfileStatus: domain.ProfileStatusProfiled,
+		ProfileJSON: `{"schema":{"columns":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"},{"name":"e"},{"name":"f"},{"name":"g"},{"name":"h"},{"name":"channel"}]}}`,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	for _, p := range []*domain.SemanticProfile{prof1, prof2, profLowOverlap} {
+		if err := profRepo.Create(ctx, p); err != nil {
+			t.Fatalf("seed profile %s: %v", p.ID, err)
+		}
+	}
+
+	assetRepo := sqliterepo.NewSemanticAssetRepository(store.DB)
+	auditRepo := sqliterepo.NewAuditEventRepository(store.DB)
+	svc := NewSourceService(
+		dsRepo,
+		sqliterepo.NewSourceConfigRepository(store.DB),
+		snapRepo,
+		sqliterepo.NewSessionSourceBindingRepository(store.DB),
+		profRepo,
+		sqliterepo.NewSemanticConfirmationRepository(store.DB),
+		assetRepo,
+		auditRepo,
+	)
+	svc.SetTxManager(sqliterepo.NewTxManager(store.DB))
+
+	asset := &domain.SemanticAsset{
+		ID: "sa_overlap_1", WorkspaceID: "ws_1", SourceID: "ds_1", SchemaSignature: "sig_jan",
+		AssetKind: domain.SemanticAssetKindPatch, AssetKey: "sc_1", AssetValueJSON: `{"note":"含税花费"}`,
+		CreatedFromProfileID: "sp_jan", CreatedFromConfirmationID: "sc_1", CreatedBy: "u_1",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := assetRepo.Upsert(ctx, asset); err != nil {
+		t.Fatalf("upsert asset: %v", err)
+	}
+
+	// Cross-table overlap: 3 shared out of 4 union = 0.75
+	matches, err := svc.MatchSemanticAssetsForProfile(ctx, "ws_1", prof2)
+	if err != nil {
+		t.Fatalf("MatchSemanticAssetsForProfile: %v", err)
+	}
+	if len(matches) != 1 || matches[0].MatchType != "column_overlap" || len(matches[0].SharedColumns) != 3 || matches[0].OverlapRatio != 0.75 {
+		t.Fatalf("expected column_overlap match (3 shared, 0.75), got %#v", matches)
+	}
+
+	// Exact schema match sorts first with overlap_ratio 1.0
+	exactMatches, err := svc.MatchSemanticAssetsForProfile(ctx, "ws_1", prof1)
+	if err != nil || len(exactMatches) != 1 || exactMatches[0].MatchType != "exact_schema" || exactMatches[0].OverlapRatio != 1.0 {
+		t.Fatalf("expected exact_schema match, got %#v (err=%v)", exactMatches, err)
+	}
+
+	// Insufficient overlap (<2 shared columns) must not match
+	lowMatches, err := svc.MatchSemanticAssetsForProfile(ctx, "ws_1", profLowOverlap)
+	if err != nil || len(lowMatches) != 0 {
+		t.Fatalf("expected no overlap match for low-overlap schema, got %#v (err=%v)", lowMatches, err)
+	}
+
+	listed, err := svc.ListWorkspaceSemanticAssets(ctx, "ws_1")
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("expected 1 listed workspace asset, got %#v (err=%v)", listed, err)
+	}
+
+	if err := svc.DeleteWorkspaceSemanticAsset(ctx, "ws_1", "s_1", "u_1", "sa_overlap_1"); err != nil {
+		t.Fatalf("DeleteWorkspaceSemanticAsset: %v", err)
+	}
+	listedAfter, err := svc.ListWorkspaceSemanticAssets(ctx, "ws_1")
+	if err != nil || len(listedAfter) != 0 {
+		t.Fatalf("expected 0 assets after deletion, got %#v (err=%v)", listedAfter, err)
+	}
+	events, err := auditRepo.ListByWorkspace(ctx, "ws_1", 10)
+	if err != nil || len(events) != 1 || events[0].EventType != "semantic_asset_deleted" {
+		t.Fatalf("expected semantic_asset_deleted audit event, got %#v (err=%v)", events, err)
+	}
 }

@@ -2,9 +2,11 @@ package tools
 
 import (
 	"bytes"
+	"net/url"
 	"regexp"
 	"strings"
 
+	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"golang.org/x/net/html"
 )
 
@@ -67,7 +69,10 @@ var (
 	// Report scripts load exclusively from same-origin static assets. Each
 	// (id, path) pair is an exact match, so a CDN URL or a path trick such as
 	// /assets/echarts.min.js/../../evil.js is rejected.
-	reportScriptSources = map[string]string{
+	//
+	// The base set is static; reportAllowedScriptSources() merges in the
+	// configured ECharts URL at call time when it differs from the default.
+	reportScriptSourcesBase = map[string]string{
 		"oda-echarts-loader":   "/assets/echarts.min.js",
 		"oda-chart-runtime":    "/oda-chart-runtime.js",
 		"oda-math-loader":      "/assets/katex/katex.min.js",
@@ -82,10 +87,63 @@ var (
 		"id": {}, "title": {}, "colspan": {}, "rowspan": {}, "width": {},
 		"height": {}, "alt": {}, "role": {}, "lang": {}, "dir": {},
 	}
-	inlineStyleDangerous = regexp.MustCompile(`(?i)(?:expression|javascript|vbscript|behavior|@import)\s*\(`)
-	inlineStyleURL       = regexp.MustCompile(`(?i)url\s*\(`)
-	styleImportRule      = regexp.MustCompile(`(?i)@import[^;]*(?:;|$)`)
+	inlineStyleDangerous  = regexp.MustCompile(`(?i)(?:expression|javascript|vbscript|behavior|@import)\s*\(`)
+	inlineStyleURL        = regexp.MustCompile(`(?i)url\s*\(`)
+	exportSafeDataImageRe = regexp.MustCompile(`(?i)^data:image/(png|jpeg);base64,[a-z0-9+/=]+$`)
+	exportAllowedTags     = tagSet(
+		"html", "head", "body", "title", "style",
+		"div", "span", "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+		"table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
+		"ul", "ol", "li", "dl", "dt", "dd", "a", "strong", "em", "b", "i",
+		"u", "s", "mark", "small", "sub", "sup", "blockquote", "pre", "code",
+		"img", "figure", "figcaption", "section", "article", "aside", "header",
+		"footer", "main", "nav", "details", "summary",
+	)
+	exportRemoveTags = tagSet(
+		"script", "link", "meta", "iframe", "svg", "object", "embed",
+		"audio", "video", "applet", "base", "form", "input", "button",
+		"select", "textarea", "noscript", "source", "track", "canvas",
+	)
 )
+
+// SanitizeExportHTML applies a strict AST allowlist suitable for offline
+// document export (e.g., pandoc DOCX conversion). It removes all active tags,
+// external stylesheets/media, local filesystem paths, and non-PNG/JPEG images.
+func SanitizeExportHTML(source string) string {
+	if strings.TrimSpace(source) == "" {
+		return ""
+	}
+	doc, err := html.Parse(strings.NewReader(source))
+	if err != nil {
+		return ""
+	}
+	sanitizeExportTree(doc)
+	return renderSanitizedDocument(doc)
+}
+
+func sanitizeExportTree(doc *html.Node) {
+	var toUnwrap, toRemove []*html.Node
+	for node := doc.FirstChild; node != nil; node = node.NextSibling {
+		walkSanitizeTree(node, exportAllowedTags, exportRemoveTags, cleanExportAttributes, &toUnwrap, &toRemove)
+	}
+	for i := len(toUnwrap) - 1; i >= 0; i-- {
+		unwrapNode(toUnwrap[i])
+	}
+	for i := len(toRemove) - 1; i >= 0; i-- {
+		removeNode(toRemove[i])
+	}
+	for _, node := range collectNodes(doc, "style") {
+		setTextContent(node, sanitizeCSS(textContent(node)))
+	}
+	if body := findFirstNode(doc, "body"); body != nil {
+		className := sanitizeBodyClass(attributeValue(body, "class"))
+		if className == "" {
+			removeAttribute(body, "class")
+		} else {
+			setAttribute(body, "class", className)
+		}
+	}
+}
 
 func tagSet(tags ...string) map[string]struct{} {
 	set := make(map[string]struct{}, len(tags))
@@ -100,7 +158,7 @@ func tagSet(tags ...string) map[string]struct{} {
 func sanitizeReportTree(doc *html.Node) {
 	var toUnwrap, toRemove []*html.Node
 	for node := doc.FirstChild; node != nil; node = node.NextSibling {
-		walkReportNode(node, &toUnwrap, &toRemove)
+		walkSanitizeTree(node, reportAllowedTags, reportRemoveTags, cleanReportAttributes, &toUnwrap, &toRemove)
 	}
 	for i := len(toUnwrap) - 1; i >= 0; i-- {
 		unwrapNode(toUnwrap[i])
@@ -115,13 +173,14 @@ func sanitizeReportTree(doc *html.Node) {
 			removeNode(node)
 		}
 	}
+	for _, node := range collectNodes(doc, "link") {
+		if !strings.EqualFold(strings.TrimSpace(attributeValue(node, "rel")), "stylesheet") ||
+			strings.TrimSpace(attributeValue(node, "href")) == "" {
+			removeNode(node)
+		}
+	}
 	for _, node := range collectNodes(doc, "style") {
-		// Order matters for the fixpoint: the @import statement is removed whole
-		// first (the client does the same), then any url() load, then the shared
-		// script-vector stripper.
-		css := styleImportRule.ReplaceAllString(textContent(node), "")
-		css = inlineStyleURL.ReplaceAllString(css, "")
-		setTextContent(node, sanitizeCSS(css))
+		setTextContent(node, sanitizeCSS(textContent(node)))
 	}
 	if body := findFirstNode(doc, "body"); body != nil {
 		className := sanitizeBodyClass(attributeValue(body, "class"))
@@ -133,24 +192,98 @@ func sanitizeReportTree(doc *html.Node) {
 	}
 }
 
-func walkReportNode(node *html.Node, toUnwrap, toRemove *[]*html.Node) {
+func walkSanitizeTree(
+	node *html.Node,
+	allowedTags, removeTags map[string]struct{},
+	cleanAttrs func(*html.Node),
+	toUnwrap, toRemove *[]*html.Node,
+) {
 	for child := node.FirstChild; child != nil; {
 		next := child.NextSibling
-		walkReportNode(child, toUnwrap, toRemove)
+		walkSanitizeTree(child, allowedTags, removeTags, cleanAttrs, toUnwrap, toRemove)
 		child = next
 	}
 	if node.Type != html.ElementNode {
 		return
 	}
-	if _, remove := reportRemoveTags[node.Data]; remove {
+	if _, remove := removeTags[node.Data]; remove {
 		*toRemove = append(*toRemove, node)
 		return
 	}
-	if _, allowed := reportAllowedTags[node.Data]; !allowed {
+	if _, allowed := allowedTags[node.Data]; !allowed {
 		*toUnwrap = append(*toUnwrap, node)
 		return
 	}
-	cleanReportAttributes(node)
+	cleanAttrs(node)
+}
+
+func cleanExportAttributes(node *html.Node) {
+	for _, attr := range append([]html.Attribute(nil), node.Attr...) {
+		name := strings.ToLower(strings.TrimSpace(attr.Key))
+		value := attr.Val
+		switch {
+		case strings.HasPrefix(name, "on"):
+			removeAttribute(node, attr.Key)
+		case name == "src":
+			trimmed := strings.TrimSpace(value)
+			if node.Data == "img" && exportSafeDataImageRe.MatchString(trimmed) {
+				setAttribute(node, attr.Key, trimmed)
+			} else {
+				removeAttribute(node, attr.Key)
+			}
+		case name == "href":
+			if node.Data == "a" {
+				if safe, ok := sanitizeExportHref(value); ok {
+					setAttribute(node, attr.Key, safe)
+					setAttribute(node, "rel", "noopener noreferrer")
+					setAttribute(node, "target", "_blank")
+					continue
+				}
+			}
+			removeAttribute(node, attr.Key)
+		case name == "style":
+			if safe := sanitizeInlineStyle(value); safe != "" {
+				setAttribute(node, attr.Key, safe)
+			} else {
+				removeAttribute(node, attr.Key)
+			}
+		case name == "class":
+			if safe := sanitizeBodyClass(value); safe != "" {
+				setAttribute(node, attr.Key, safe)
+			} else {
+				removeAttribute(node, attr.Key)
+			}
+		case name == "id" || isReportAttributeName(name):
+			// Keep structural ids and presentation attributes.
+		case name == "target" || name == "rel":
+			// Only preserved on safe <a> elements above; strip elsewhere.
+			if node.Data != "a" {
+				removeAttribute(node, attr.Key)
+			}
+		default:
+			removeAttribute(node, attr.Key)
+		}
+	}
+}
+
+func sanitizeExportHref(raw string) (string, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" || strings.HasPrefix(value, "//") || strings.Contains(value, "\\") {
+		return "", false
+	}
+	if strings.HasPrefix(value, "#") {
+		return value, true
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return "", false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "mailto":
+		return value, true
+	default:
+		return "", false
+	}
 }
 
 func cleanReportAttributes(node *html.Node) {
@@ -163,15 +296,25 @@ func cleanReportAttributes(node *html.Node) {
 		case name == "id" || name == "content":
 			// Reports depend on ids (blocks, charts, anchors). Scripts are the
 			// exception: only the five loader ids are real.
-			allowed := name == "id" && (node.Data != "script" || isAllowedReportScriptID(value))
+			// content is allowed on <meta> (e.g. viewport) but stripped elsewhere.
+			allowed := false
+			if name == "id" {
+				allowed = node.Data != "script" || isAllowedReportScriptID(value)
+			} else if name == "content" {
+				allowed = node.Data == "meta"
+			}
 			if !allowed {
 				removeAttribute(node, attr.Key)
 			}
 		case name == "href" || name == "src":
 			safe := ""
 			if node.Data == "link" && name == "href" {
-				if isSameOriginPath(value) {
-					safe = value
+				if isAllowedLocalAppPath(value) {
+					safe = strings.TrimSpace(value)
+				}
+			} else if node.Data == "script" && name == "src" {
+				if isAllowedReportScript(node) {
+					safe = strings.TrimSpace(value)
 				}
 			} else if resolved, ok := sanitizeURL(strings.TrimSpace(value)); ok {
 				safe = resolved
@@ -184,6 +327,10 @@ func cleanReportAttributes(node *html.Node) {
 			if name == "href" && node.Data == "a" {
 				setAttribute(node, "rel", "noopener noreferrer")
 				setAttribute(node, "target", "_blank")
+			}
+		case name == "rel" && node.Data == "link":
+			if !strings.EqualFold(strings.TrimSpace(value), "stylesheet") {
+				removeAttribute(node, attr.Key)
 			}
 		case name == "style":
 			// Reports own chart styling, so inline style survives but without
@@ -222,7 +369,7 @@ func isReportAttributeName(name string) bool {
 }
 
 func isAllowedReportScriptID(id string) bool {
-	_, ok := reportScriptSources[id]
+	_, ok := reportAllowedScriptSources()[id]
 	return ok
 }
 
@@ -232,13 +379,27 @@ func isAllowedReportScript(node *html.Node) bool {
 	if src == "" || id == "" {
 		return false
 	}
-	expected, ok := reportScriptSources[id]
+	expected, ok := reportAllowedScriptSources()[id]
 	if !ok {
 		return false
 	}
 	// There is no request origin at render time, so only relative same-origin
 	// paths are accepted; an absolute URL is never allowlisted.
-	return src == expected
+	return isSameOriginPath(src) && src == expected
+}
+
+// reportAllowedScriptSources returns the script allowlist, dynamically merging
+// the configured ReportEchartsUrl when it differs from the compiled-in default.
+func reportAllowedScriptSources() map[string]string {
+	if config.Cfg == nil || config.Cfg.ReportEchartsUrl == "" || config.Cfg.ReportEchartsUrl == reportScriptSourcesBase["oda-echarts-loader"] {
+		return reportScriptSourcesBase
+	}
+	merged := make(map[string]string, len(reportScriptSourcesBase))
+	for k, v := range reportScriptSourcesBase {
+		merged[k] = v
+	}
+	merged["oda-echarts-loader"] = config.Cfg.ReportEchartsUrl
+	return merged
 }
 
 // isSameOriginPath reports whether a URL is a document-relative path. Absolute
@@ -252,16 +413,14 @@ func isSameOriginPath(value string) bool {
 }
 
 func sanitizeInlineStyle(value string) string {
-	if strings.ContainsRune(value, '<') {
-		return ""
-	}
-	if inlineStyleDangerous.MatchString(value) {
-		return ""
-	}
-	// Inline styles must not trigger a load; <img> goes through the attribute
-	// sanitizer instead.
-	if inlineStyleURL.MatchString(value) {
-		return ""
+	normalized := decodeCSSEscapes(cssCommentRe.ReplaceAllString(value, ""))
+	for _, candidate := range []string{value, normalized} {
+		if strings.ContainsRune(candidate, '<') {
+			return ""
+		}
+		if inlineStyleDangerous.MatchString(candidate) || inlineStyleURL.MatchString(candidate) || cssStripRe.MatchString(candidate) {
+			return ""
+		}
 	}
 	return value
 }

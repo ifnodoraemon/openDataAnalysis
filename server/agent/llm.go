@@ -15,11 +15,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/ifnodoraemon/openDataAnalysis/internal/jsoncontract"
 	"github.com/ifnodoraemon/openDataAnalysis/tools"
 	anthropic "github.com/liushuangls/go-anthropic/v2"
 )
+
+// maxLLMResponseBodyBytes bounds how many bytes the client reads from a
+// provider response. A body larger than this is rejected as truncated.
+const maxLLMResponseBodyBytes = 10 * 1024 * 1024
 
 // LLMClient 统一的 LLM 客户端，支持 OpenAI 和 Anthropic
 type LLMClient struct {
@@ -53,7 +58,7 @@ func NewLLMClient() *LLMClient {
 }
 
 func llmHTTPTimeout() time.Duration {
-	seconds := 240
+	seconds := 120
 	if config.Cfg != nil && config.Cfg.LLMHTTPTimeoutSec > 0 {
 		seconds = config.Cfg.LLMHTTPTimeoutSec
 	}
@@ -61,7 +66,7 @@ func llmHTTPTimeout() time.Duration {
 }
 
 func llmRetryBudget() time.Duration {
-	seconds := 360
+	seconds := 150
 	if config.Cfg != nil && config.Cfg.LLMRetryBudgetSec > 0 {
 		seconds = config.Cfg.LLMRetryBudgetSec
 	}
@@ -140,8 +145,30 @@ func isRetryableLLMError(err error) bool {
 	return isTransientTransportError(err)
 }
 
+// LLMRequestObservation describes one provider request attempt. The runtime
+// turns it into operational telemetry so run duration can be attributed to
+// model latency instead of being inferred from the gap between tool events.
+type LLMRequestObservation struct {
+	CallID       string
+	Attempt      int
+	Provider     string
+	Model        string
+	Duration     time.Duration
+	Err          error
+	Usage        LLMUsage
+	ContentChars int
+	ToolCalls    int
+}
+
 // ChatWithTools 统一的调用接口，包含对底层网络不稳定的重试逻辑（指数退避，区分可重试错误）
 func (l *LLMClient) ChatWithTools(ctx context.Context, bundle *PromptBundle, toolSpecs []tools.ToolSpec) (*LLMResponse, error) {
+	return l.ChatWithToolsObserved(ctx, bundle, toolSpecs, nil)
+}
+
+// ChatWithToolsObserved is ChatWithTools with a per-attempt observer. The
+// observer is a telemetry seam only: it cannot change the request, the retry
+// decision, or the returned response.
+func (l *LLMClient) ChatWithToolsObserved(ctx context.Context, bundle *PromptBundle, toolSpecs []tools.ToolSpec, observe func(LLMRequestObservation)) (*LLMResponse, error) {
 	if err := validatePromptBundle(bundle); err != nil {
 		return nil, err
 	}
@@ -160,15 +187,19 @@ func (l *LLMClient) ChatWithTools(ctx context.Context, bundle *PromptBundle, too
 
 	var resp *LLMResponse
 	var err error
+	callID := uuid.NewString()
 
-	// 指数退避：1s, 3s, 8s（共 3 次重试，第 0 次无等待）
-	retryDelays := []time.Duration{time.Second, 3 * time.Second, 8 * time.Second}
+	// 指数退避：1s, 3s（共 2 次重试，第 0 次无等待）。A third retry let one
+	// stalled provider consume most of a run's budget before the agent could
+	// make any progress; the retry horizon is now bounded by the retry budget.
+	retryDelays := []time.Duration{time.Second, 3 * time.Second}
 
 	for attempt := 0; attempt <= len(retryDelays); attempt++ {
 		if retryCtx.Err() != nil {
 			return nil, fmt.Errorf("LLM retry budget exceeded: %w", retryCtx.Err())
 		}
 
+		attemptStart := time.Now()
 		switch l.provider {
 		case "anthropic":
 			resp, err = l.chatAnthropic(retryCtx, bundle, toolSpecs)
@@ -178,6 +209,25 @@ func (l *LLMClient) ChatWithTools(ctx context.Context, bundle *PromptBundle, too
 			resp, err = l.chatOpenAI(retryCtx, bundle, toolSpecs)
 		default:
 			return nil, fmt.Errorf("unsupported LLM_PROVIDER %q", l.provider)
+		}
+
+		if observe != nil {
+			observation := LLMRequestObservation{
+				CallID:   callID,
+				Attempt:  attempt + 1,
+				Provider: l.provider,
+				Model:    l.model,
+				Duration: time.Since(attemptStart),
+				Err:      err,
+			}
+			if resp != nil {
+				observation.Usage = resp.Usage
+				if len(resp.Choices) > 0 {
+					observation.ContentChars = len([]rune(resp.Choices[0].Message.Content))
+					observation.ToolCalls = len(resp.Choices[0].Message.ToolCalls)
+				}
+			}
+			observe(observation)
 		}
 
 		if err == nil {
@@ -199,7 +249,7 @@ func (l *LLMClient) ChatWithTools(ctx context.Context, bundle *PromptBundle, too
 		}
 	}
 
-	return nil, fmt.Errorf("LLM API request failed after %d retries: %v", len(retryDelays), err)
+	return nil, fmt.Errorf("LLM API request failed after %d retries: %w", len(retryDelays), err)
 }
 
 func countRuntimeContextChars(ctxs []RuntimeContextBlock) int {
@@ -316,9 +366,12 @@ func (l *LLMClient) chatOpenAI(ctx context.Context, bundle *PromptBundle, toolSp
 		return nil, statusErr
 	}
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read Responses body: %w", err)
+	}
+	if len(respBytes) > maxLLMResponseBodyBytes {
+		return nil, fmt.Errorf("Responses body exceeds %d bytes limit", maxLLMResponseBodyBytes)
 	}
 	responsePath := llmDebugWriter.WriteBlob(span, "response.json", respBytes)
 
@@ -749,9 +802,12 @@ func (l *LLMClient) chatOpenAIChatCompletions(ctx context.Context, endpoint stri
 		return nil, statusErr
 	}
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read Chat Completions body: %w", err)
+	}
+	if len(respBytes) > maxLLMResponseBodyBytes {
+		return nil, fmt.Errorf("Chat Completions body exceeds %d bytes limit", maxLLMResponseBodyBytes)
 	}
 	responsePath := llmDebugWriter.WriteBlob(span, "response.json", respBytes)
 
@@ -936,19 +992,13 @@ func (l *LLMClient) convertResponsesResponse(resp *responsesAPIResponse) *LLMRes
 		FinishReason: LLMFinishReasonStop,
 	}
 
-	var textParts []string
-	if strings.TrimSpace(resp.OutputText) != "" {
-		textParts = append(textParts, resp.OutputText)
-	}
-
+	var messageParts []string
 	for _, item := range resp.Output {
 		switch item.Type {
 		case "message":
-			if strings.TrimSpace(resp.OutputText) == "" {
-				for _, content := range item.Content {
-					if strings.TrimSpace(content.Text) != "" {
-						textParts = append(textParts, content.Text)
-					}
+			for _, content := range item.Content {
+				if strings.TrimSpace(content.Text) != "" {
+					messageParts = append(messageParts, content.Text)
 				}
 			}
 		case "function_call":
@@ -968,6 +1018,22 @@ func (l *LLMClient) convertResponsesResponse(resp *responsesAPIResponse) *LLMRes
 				"id":   item.ID,
 			})
 		}
+	}
+	var textParts []string
+	joinedMessages := strings.Join(messageParts, "")
+	switch {
+	case joinedMessages != "" && strings.TrimSpace(resp.OutputText) != "":
+		if strings.Contains(joinedMessages, resp.OutputText) {
+			textParts = append(textParts, joinedMessages)
+		} else if strings.Contains(resp.OutputText, joinedMessages) {
+			textParts = append(textParts, resp.OutputText)
+		} else {
+			textParts = append(textParts, resp.OutputText, joinedMessages)
+		}
+	case joinedMessages != "":
+		textParts = append(textParts, joinedMessages)
+	case strings.TrimSpace(resp.OutputText) != "":
+		textParts = append(textParts, resp.OutputText)
 	}
 	choice.Message.Content = strings.Join(textParts, "")
 	return &LLMResponse{
@@ -1183,10 +1249,18 @@ func (l *LLMClient) chatAnthropic(ctx context.Context, bundle *PromptBundle, too
 		})
 	}
 
+	if l.anthropicClient == nil {
+		return nil, fmt.Errorf("Anthropic client is not initialized")
+	}
+
 	// 调用 Anthropic API
+	maxTokens := 8192
+	if config.Cfg != nil && config.Cfg.LLMMaxTokens > 0 {
+		maxTokens = config.Cfg.LLMMaxTokens
+	}
 	req := anthropic.MessagesRequest{
 		Model:     anthropic.Model(l.model),
-		MaxTokens: 8192,
+		MaxTokens: maxTokens,
 		Messages:  anthropicMsgs,
 	}
 	if systemPrompt != "" {
@@ -1265,6 +1339,10 @@ func (l *LLMClient) convertAnthropicResponse(resp *anthropic.MessagesResponse) (
 
 	for _, block := range resp.Content {
 		switch block.Type {
+		case "thinking", "redacted_thinking":
+			// Extended thinking blocks are reasoning traces, not user-visible
+			// text or tool invocations; skip them without failing the turn.
+			continue
 		case "text":
 			if block.Text != nil {
 				textParts = append(textParts, *block.Text)
@@ -1300,6 +1378,12 @@ func (l *LLMClient) convertAnthropicResponse(resp *anthropic.MessagesResponse) (
 		choice.FinishReason = LLMFinishReasonStop
 	case "tool_use":
 		choice.FinishReason = LLMFinishReasonToolCalls
+	case "max_tokens", "stop_sequence", "pause_turn":
+		if len(choice.Message.ToolCalls) > 0 {
+			choice.FinishReason = LLMFinishReasonToolCalls
+		} else {
+			choice.FinishReason = LLMFinishReasonStop
+		}
 	default:
 		return nil, fmt.Errorf("Anthropic response has unsupported stop_reason %q", resp.StopReason)
 	}

@@ -280,13 +280,43 @@ func (r *RunRepository) ListBySession(ctx context.Context, sessionID string, lim
 	}
 	if len(runs) > 1 {
 		sort.Slice(runs, func(i, j int) bool {
-			return runs[i].CreatedAt.After(runs[j].CreatedAt)
+			if !runs[i].CreatedAt.Equal(runs[j].CreatedAt) {
+				return runs[i].CreatedAt.After(runs[j].CreatedAt)
+			}
+			return runs[i].ID > runs[j].ID
 		})
 	}
 	if limit > 0 && len(runs) > limit {
 		runs = runs[:limit]
 	}
 	return runs, nil
+}
+
+func (r *RunRepository) ListBySessionPaged(ctx context.Context, sessionID string, limit, offset int) ([]domain.AnalysisRun, bool, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	all, err := r.ListBySession(ctx, sessionID, -1)
+	if err != nil {
+		return nil, false, err
+	}
+	if offset >= len(all) {
+		return []domain.AnalysisRun{}, false, nil
+	}
+	end := offset + limit
+	hasMore := false
+	if end < len(all) {
+		hasMore = true
+	} else {
+		end = len(all)
+	}
+	return all[offset:end], hasMore, nil
 }
 
 func (r *RunRepository) ListByParent(ctx context.Context, parentRunID string) ([]domain.AnalysisRun, error) {

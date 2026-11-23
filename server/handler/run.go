@@ -46,12 +46,17 @@ func ListRunsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无权访问此会话", http.StatusForbidden)
 		return
 	}
+	limit, offset, err := parsePaginationParams(r, "limit", "offset")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err := recoverStaleSessionRuns(r.Context(), sessionID); err != nil {
 		writeHandlerError(w, http.StatusInternalServerError, "恢复任务状态失败", err)
 		return
 	}
 
-	runs, err := runRepo.ListBySession(r.Context(), sessionID, 20)
+	runs, hasMore, err := runRepo.ListBySessionPaged(r.Context(), sessionID, limit, offset)
 	if err != nil {
 		writeHandlerError(w, http.StatusInternalServerError, "获取任务历史失败", err)
 		return
@@ -63,7 +68,10 @@ func ListRunsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]interface{}{
-		"runs": serializedRuns,
+		"runs":     serializedRuns,
+		"has_more": hasMore,
+		"limit":    limit,
+		"offset":   offset,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -313,10 +321,29 @@ func summarizeRunMessage(msg domain.RunMessage) string {
 		return clipPreviewText(content, 120)
 	case "run_completed":
 		return clipPreviewText(content, 120)
+	case "run_cancelled":
+		var payload map[string]interface{}
+		if err := jsoncontract.Decode([]byte(content), &payload); err == nil {
+			if message, ok := payload["message"].(string); ok && strings.TrimSpace(message) != "" {
+				return clipPreviewText(message, 120)
+			}
+		}
+		if content != "" {
+			return clipPreviewText(content, 120)
+		}
+		return "任务已取消"
+	case "user_request_input":
+		var payload map[string]interface{}
+		if err := jsoncontract.Decode([]byte(content), &payload); err == nil {
+			if question, ok := payload["question"].(string); ok && strings.TrimSpace(question) != "" {
+				return clipPreviewText(question, 120)
+			}
+		}
+		return "等待用户输入"
 	case "error":
 		return clipPreviewText(content, 120)
 	default:
-		return clipPreviewText(content, 120)
+		return ""
 	}
 }
 

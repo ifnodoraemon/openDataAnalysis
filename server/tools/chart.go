@@ -4,11 +4,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+
+	"github.com/ifnodoraemon/openDataAnalysis/internal/jsoncontract"
+)
+
+// Chart request enums and field names, reported as facts when a chart spec is
+// rejected. They mirror the Parameters schema and the dimension validator.
+var (
+	chartRequiredFields = []string{"chart_id", "option"}
+	chartAllowedFields  = []string{"chart_id", "title", "option", "width", "height", "sources"}
+	chartDimensionUnits = []string{"px", "%", "em", "rem", "vh", "vw"}
+	chartEvidenceKinds  = []string{"result", "artifact", "chart"}
 )
 
 // ChartData 图表数据结构
 type ChartData struct {
 	ID      string          `json:"id"`
+	Title   string          `json:"title,omitempty"`
 	Option  json.RawMessage `json:"option"` // ECharts option JSON
 	Width   string          `json:"width,omitempty"`
 	Height  string          `json:"height,omitempty"`
@@ -90,8 +103,14 @@ func (t *CreateChartTool) Execute(args json.RawMessage) (string, error) {
 		return "", fmt.Errorf("report state is not initialized")
 	}
 	var params createChartParams
-	if err := decodeToolArgs(args, &params); err != nil {
+	if err := jsoncontract.Validate(args); err != nil {
+		// A malformed JSON body is an argument transport problem, not a chart
+		// spec problem, so it keeps the same execution-error path as any other
+		// malformed call. Decoded-but-wrong arguments get structured facts.
 		return "", fmt.Errorf("failed to parse parameters: %w", err)
+	}
+	if err := decodeToolArgs(args, &params); err != nil {
+		return chartArgumentFeedback(err), nil
 	}
 
 	t.ReportState.Lock()
@@ -100,7 +119,7 @@ func (t *CreateChartTool) Execute(args json.RawMessage) (string, error) {
 	if err != nil {
 		var validationErr reportChartValidationError
 		if errors.As(err, &validationErr) {
-			return chartValidationFeedback("invalid_chart_spec", validationErr.ChartID, validationErr.Title, "invalid chart definition", validationErr.Detail), nil
+			return chartValidationFeedback("invalid_chart_spec", validationErr), nil
 		}
 		var scopeErr reportChartScopeError
 		if errors.As(err, &scopeErr) {
@@ -117,14 +136,58 @@ func (t *CreateChartTool) Execute(args json.RawMessage) (string, error) {
 	}), nil
 }
 
-func chartValidationFeedback(code, chartID, title, message, detail string) string {
+// chartValidationFeedback reports a rejected chart definition as facts: which
+// field failed, which required fields were absent and which values an
+// enumerated field accepts. It states no remedy.
+func chartValidationFeedback(code string, failure reportChartValidationError) string {
 	payload := map[string]interface{}{
-		"chart_id": chartID,
-		"title":    title,
+		"chart_id":        failure.ChartID,
+		"title":           failure.Title,
+		"required_fields": chartRequiredFields,
 	}
-	if detail != "" {
-		payload["detail"] = detail
+	if failure.Detail != "" {
+		payload["detail"] = failure.Detail
 	}
-	payload["required_fields"] = []string{"chart_id", "option"}
-	return toolFailure("report_create_chart", code, message, payload)
+	if failure.Field != "" {
+		payload["invalid_field"] = failure.Field
+	}
+	if len(failure.MissingFields) > 0 {
+		payload["missing_fields"] = failure.MissingFields
+	}
+	if len(failure.AllowedValues) > 0 {
+		payload["allowed_values"] = failure.AllowedValues
+	}
+	return toolFailure("report_create_chart", code, "invalid chart definition", payload)
+}
+
+// chartArgumentFeedback reports arguments that decoded but do not match the
+// chart contract: the offending field, the accepted field names and the
+// required ones.
+func chartArgumentFeedback(err error) string {
+	payload := map[string]interface{}{
+		"detail":          err.Error(),
+		"required_fields": chartRequiredFields,
+		"allowed_fields":  chartAllowedFields,
+	}
+	if field := chartInvalidArgumentField(err.Error()); field != "" {
+		payload["invalid_field"] = field
+	}
+	return toolFailure("report_create_chart", "invalid_chart_spec", "chart parameters do not match the tool contract", payload)
+}
+
+// The standard library's decode errors name the offending key, either as an
+// unknown field or as a struct field path using the JSON tag.
+var (
+	unknownChartFieldPattern = regexp.MustCompile(`unknown field "([^"]+)"`)
+	chartStructFieldPattern  = regexp.MustCompile(`Go struct field [^.]+\.([A-Za-z0-9_]+)`)
+)
+
+func chartInvalidArgumentField(detail string) string {
+	if match := unknownChartFieldPattern.FindStringSubmatch(detail); match != nil {
+		return match[1]
+	}
+	if match := chartStructFieldPattern.FindStringSubmatch(detail); match != nil {
+		return match[1]
+	}
+	return ""
 }

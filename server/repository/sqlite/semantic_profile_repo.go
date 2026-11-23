@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SemanticProfileRepository struct{ db *sql.DB }
+type SemanticProfileRepository struct{ db DBTX }
 
-func NewSemanticProfileRepository(db *sql.DB) *SemanticProfileRepository {
+func NewSemanticProfileRepository(db DBTX) *SemanticProfileRepository {
 	return &SemanticProfileRepository{db: db}
 }
 

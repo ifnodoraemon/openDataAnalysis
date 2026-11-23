@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,7 +20,10 @@ import (
 
 func main() {
 	config.Load()
-	handler.Initialize()
+	if err := handler.Initialize(); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
 
 	r := chi.NewRouter()
 
@@ -46,8 +50,10 @@ func main() {
 	})
 
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"status":"ok"}`))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	r.Get("/api/readyz", handler.ReadyzHandler)
 
 	r.Group(func(protected chi.Router) {
 		protected.Use(handler.AuthMiddleware)
@@ -84,7 +90,10 @@ func main() {
 			api.Delete("/api/sessions/{sessionID}/sources/{sourceID}", handler.DeleteSessionSourceHandler)
 			api.Get("/api/semantic-profiles/{profileID}", handler.SemanticProfileDetailHandler)
 			api.Post("/api/semantic-profiles/{profileID}/confirm", handler.ConfirmProfileHandler)
+			api.Get("/api/semantic-assets", handler.ListSemanticAssetsHandler)
+			api.Delete("/api/semantic-assets/{assetID}", handler.DeleteSemanticAssetHandler)
 			api.Post("/api/data-sources", handler.CreateDataSourceHandler)
+			api.Post("/api/data-sources/discover", handler.DiscoverDataSourceObjectsHandler)
 			api.Get("/api/data-sources", handler.ListDataSourcesHandler)
 			api.Get("/api/data-source-types", handler.ListDataSourceTypesHandler)
 			api.Put("/api/data-sources/{sourceID}", handler.UpdateDataSourceHandler)
@@ -132,6 +141,7 @@ func main() {
 	if handler.ShutdownEventPersistWorker != nil {
 		handler.ShutdownEventPersistWorker()
 	}
+	handler.StopRateLimiters()
 	handler.StopLoginCleanup()
 	handler.StopSessionCleanup()
 

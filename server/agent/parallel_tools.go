@@ -62,9 +62,13 @@ type plannedToolCall struct {
 // that decides whether the tool is advertised. A tool that went down between
 // the request and the call fails with a structured result instead of running.
 func (e *Engine) planToolCalls(ctx context.Context, calls []LLMToolCall) ([]plannedToolCall, error) {
+	return e.planToolCallsWithRegistry(ctx, e.registry, calls)
+}
+
+func (e *Engine) planToolCallsWithRegistry(ctx context.Context, registry *tools.Registry, calls []LLMToolCall) ([]plannedToolCall, error) {
 	plan := make([]plannedToolCall, 0, len(calls))
 	for _, call := range calls {
-		tool, err := e.registry.Get(call.Function.Name)
+		tool, err := registry.Get(call.Function.Name)
 		if err != nil {
 			// Unknown tool: report it as a failed call instead of aborting.
 			plan = append(plan, plannedToolCall{

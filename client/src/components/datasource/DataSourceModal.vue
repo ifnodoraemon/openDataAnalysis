@@ -1,13 +1,25 @@
 <template>
   <div v-if="open" class="modal-overlay" @click.self="$emit('close')">
-    <div class="modal-container">
+    <div
+      class="modal-container"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ds-modal-title"
+    >
       <!-- Modal Header -->
       <div class="modal-header">
         <div class="header-title">
           <span class="icon">📁</span>
-          <h2>数据源中心</h2>
+          <h2 id="ds-modal-title">数据源中心</h2>
         </div>
-        <button class="close-btn" @click="$emit('close')">&times;</button>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="关闭数据源中心"
+          @click="$emit('close')"
+        >
+          &times;
+        </button>
       </div>
 
       <!-- Modal Body with Sidebar -->
@@ -128,12 +140,26 @@
                 class="source-card"
               >
                 <div class="card-header">
-                  <span class="card-title">{{ source.display_name }}</span>
+                  <span class="card-title">{{
+                    source.mode === "live" && source.upstream_object
+                      ? `${source.display_name} · ${
+                          source.upstream_schema
+                            ? `${source.upstream_schema}.`
+                            : ""
+                        }${source.upstream_object}`
+                      : source.display_name
+                  }}</span>
                   <button
+                    type="button"
                     class="btn-text danger"
+                    :disabled="busySourceId === source.source_object_key"
                     @click="handleRemoveSessionSource(source)"
                   >
-                    移除
+                    {{
+                      busySourceId === source.source_object_key
+                        ? "移除中..."
+                        : "移除"
+                    }}
                   </button>
                 </div>
                 <div class="card-body">
@@ -159,16 +185,17 @@
             <div class="section-header">
               <h3>工作区数据库连接</h3>
               <button
+                type="button"
                 class="btn-primary"
-                @click="showCreateForm = !showCreateForm"
+                @click="toggleCreateForm"
               >
-                {{ showCreateForm ? "取消新增" : "+ 新增数据库链接" }}
+                {{ showCreateForm ? (editingSourceId ? "取消编辑" : "取消新增") : "+ 新增数据库链接" }}
               </button>
             </div>
 
-            <!-- Create DB Form -->
+            <!-- Create / Edit DB Form -->
             <div v-if="showCreateForm" class="form-card">
-              <h4>新增关系型数据库连接</h4>
+              <h4>{{ editingSourceId ? "编辑关系型数据库连接" : "新增关系型数据库连接" }}</h4>
               <div class="form-grid">
                 <input
                   v-model="newSource.name"
@@ -178,6 +205,7 @@
                 <select
                   v-model="newSource.source_type"
                   class="input-base"
+                  :disabled="Boolean(editingSourceId)"
                   @change="resetSourceTypeFields"
                 >
                   <option disabled value="">选择数据库类型</option>
@@ -213,7 +241,7 @@
                 <input
                   v-model="newSource.password"
                   type="password"
-                  placeholder="密码"
+                  :placeholder="editingSourceId ? '留空则保持原密码不变' : '密码'"
                   class="input-base"
                 />
                 <select
@@ -233,7 +261,48 @@
               </div>
 
               <div class="allowlist-box">
-                <h5>白名单配置（可绑定的表）</h5>
+                <div class="allowlist-header">
+                  <h5>白名单配置（可绑定的表）</h5>
+                  <button
+                    type="button"
+                    class="btn-text"
+                    :disabled="isDiscovering"
+                    @click="handleDiscoverObjects"
+                  >
+                    {{ isDiscovering ? "探测中..." : "🔍 探测库表并勾选" }}
+                  </button>
+                </div>
+                <div v-if="discoverError" class="error-banner">
+                  {{ discoverError }}
+                </div>
+                <div v-if="discoveredObjects.length > 0" class="discover-picker">
+                  <div class="discover-toolbar">
+                    <input
+                      v-model="discoverSearch"
+                      type="text"
+                      placeholder="筛选表名或 schema..."
+                      class="input-base sm"
+                    />
+                    <span class="discover-count">
+                      共 {{ filteredDiscoveredObjects.length }} 项
+                    </span>
+                  </div>
+                  <div class="discover-list">
+                    <label
+                      v-for="obj in filteredDiscoveredObjects"
+                      :key="`${obj.schema}.${obj.name}#${obj.kind}`"
+                      class="discover-item"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="isInAllowlist(obj)"
+                        @change="toggleAllowlistObject(obj)"
+                      />
+                      <span class="discover-name">{{ obj.schema }}.{{ obj.name }}</span>
+                      <span class="discover-kind">{{ obj.kind === "view" ? "视图" : "表" }}</span>
+                    </label>
+                  </div>
+                </div>
                 <div
                   v-for="(entry, idx) in newSource.allowlist"
                   :key="idx"
@@ -255,13 +324,16 @@
                     <option value="view">视图</option>
                   </select>
                   <button
+                    type="button"
                     class="btn-icon danger"
+                    aria-label="删除白名单行"
                     @click="newSource.allowlist.splice(idx, 1)"
                   >
                     &times;
                   </button>
                 </div>
                 <button
+                  type="button"
                   class="btn-text"
                   @click="
                     newSource.allowlist.push({ schema: '', name: '', kind: '' })
@@ -277,11 +349,12 @@
 
               <div class="form-actions">
                 <button
+                  type="button"
                   class="btn-primary"
-                  @click="handleCreateSource"
+                  @click="handleSaveSource"
                   :disabled="creating"
                 >
-                  {{ creating ? "保存中..." : "保存连接" }}
+                  {{ creating ? "保存中..." : editingSourceId ? "保存修改" : "保存连接" }}
                 </button>
               </div>
             </div>
@@ -310,14 +383,32 @@
                     >
                   </div>
                   <div class="db-actions">
-                    <button class="btn-text" @click="handleTestSource(ds)">
-                      测试连接
+                    <button
+                      type="button"
+                      class="btn-text"
+                      :disabled="busySourceId === ds.id"
+                      @click="handleTestSource(ds)"
+                    >
+                      {{ busySourceId === ds.id ? "测试中..." : "测试连接" }}
                     </button>
-                    <button class="btn-text" @click="openImportFor(ds)">
+                    <button
+                      type="button"
+                      class="btn-text"
+                      @click="openEditSource(ds)"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-text"
+                      @click="openImportFor(ds)"
+                    >
                       绑定到会话
                     </button>
                     <button
+                      type="button"
                       class="btn-text danger"
+                      :disabled="busySourceId === ds.id"
                       @click="handleDeleteWorkspaceSource(ds)"
                     >
                       删除
@@ -334,7 +425,13 @@
                 <div v-if="importError" class="error-banner">
                   {{ importError }}
                 </div>
-                <div class="table-list">
+                <div v-if="loadingCatalog" class="catalog-loading">
+                  正在加载可绑定表目录...
+                </div>
+                <div v-else-if="importCatalog.length === 0 && !importError" class="catalog-empty">
+                  未找到可绑定的表或视图，请检查白名单配置。
+                </div>
+                <div v-else class="table-list">
                   <div
                     v-for="obj in importCatalog"
                     :key="obj.schema + '.' + obj.name"
@@ -344,21 +441,24 @@
                       >{{ obj.schema }}.{{ obj.name }}</span
                     >
                     <button
+                      type="button"
                       class="btn-primary sm"
                       @click="
                         handleImport(importingSource.id, obj.schema, obj.name)
                       "
                       :disabled="isImporting"
                     >
-                      实时绑定
+                      {{ isImporting ? "绑定中..." : "实时绑定" }}
                     </button>
                   </div>
                 </div>
                 <button
+                  type="button"
                   class="btn-default mt-4"
                   @click="
                     importingSource = null;
                     importCatalog = [];
+                    importError = '';
                   "
                 >
                   关闭
@@ -376,34 +476,75 @@
               </p>
             </div>
 
-            <div class="upload-dropzone">
+            <div class="upload-dropzone" @dragover.prevent @drop.prevent="handleDrop">
               <div class="upload-icon">📄</div>
               <h4>点击或拖拽文件到此处上传</h4>
               <p>单文件最大支持 50MB</p>
-              <label
-                class="btn-primary upload-btn"
-                :class="{ disabled: isUploading }"
-              >
-                {{ isUploading ? "上传解析中..." : "选择文件" }}
-                <input
-                  type="file"
-                  accept=".csv,.xlsx"
-                  multiple
-                  @change="handleFileUpload"
-                  :disabled="isUploading"
-                  hidden
-                />
-              </label>
+              <div v-if="isUploading && store.uploadProgress.active" class="upload-progress-box">
+                <div class="upload-progress-meta">
+                  <span>正在上传 {{ store.uploadProgress.filename }}</span>
+                  <span>{{ store.uploadProgress.percent }}%</span>
+                </div>
+                <div class="upload-progress-track">
+                  <div
+                    class="upload-progress-fill"
+                    :style="{ width: store.uploadProgress.percent + '%' }"
+                  ></div>
+                </div>
+              </div>
+              <div class="upload-btn-row">
+                <label
+                  class="btn-primary upload-btn"
+                  :class="{ disabled: isUploading }"
+                >
+                  {{ isUploading ? "上传解析中..." : "选择文件" }}
+                  <input
+                    type="file"
+                    accept=".csv,.xlsx"
+                    multiple
+                    @change="handleFileUpload"
+                    :disabled="isUploading"
+                    hidden
+                  />
+                </label>
+                <button
+                  v-if="isUploading"
+                  type="button"
+                  class="btn-default"
+                  @click="store.cancelUpload()"
+                >
+                  取消上传
+                </button>
+              </div>
             </div>
           </div>
         </main>
       </div>
     </div>
+
+    <!-- In-component confirm dialog -->
+    <div v-if="confirmDialog" class="confirm-overlay" @click.self="confirmDialogCancel">
+      <div class="confirm-box">
+        <p class="confirm-message">{{ confirmDialog.message }}</p>
+        <div class="confirm-actions">
+          <button class="btn-default" @click="confirmDialogCancel">取消</button>
+          <button class="btn-primary" @click="confirmDialogAccept">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- In-component toast notification -->
+    <Transition name="fade">
+      <div v-if="toastMessage" class="toast-banner" :class="toastType">
+        <span>{{ toastMessage }}</span>
+        <button class="toast-close" @click="toastMessage = ''">&times;</button>
+      </div>
+    </Transition>
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useDataSourceStore } from "../../stores/datasource";
 import { useAgentStore } from "../../stores/agent";
 import { useAgentTransport } from "../../composables/useAgentTransport";
@@ -422,21 +563,66 @@ const { ensureSession } = useAgentTransport();
 
 const currentTab = ref("active");
 const showCreateForm = ref(false);
+const editingSourceId = ref("");
 const creating = ref(false);
 const importingSource = ref(null);
 const importCatalog = ref([]);
+const loadingCatalog = ref(false);
 const isImporting = ref(false);
 const importError = ref("");
 const createError = ref("");
-// FIFO queues: batch uploads can yield several multi-sheet/needs-agent
-// files at once, and a single-slot ref would strand every earlier file's
-// picker. The template renders the queue head via the computed aliases.
-// NOTE: InputBar.vue implements the same pending-worksheet/agent handoff
-// contract; keep them in sync.
-const pendingWorksheets = ref([]);
-const pendingAgents = ref([]);
-const pendingWorksheet = computed(() => pendingWorksheets.value[0] || null);
-const pendingAgent = computed(() => pendingAgents.value[0] || null);
+const busySourceId = ref("");
+const discoveredObjects = ref([]);
+const discoverSearch = ref("");
+const isDiscovering = ref(false);
+const discoverError = ref("");
+const filteredDiscoveredObjects = computed(() => {
+  const q = discoverSearch.value.trim().toLowerCase();
+  if (!q) return discoveredObjects.value;
+  return discoveredObjects.value.filter((obj) =>
+    `${obj.schema}.${obj.name}`.toLowerCase().includes(q),
+  );
+});
+// In-component confirm dialog state (replaces native confirm())
+const confirmDialog = ref(null); // { message, resolve }
+// In-component toast notification
+const toastMessage = ref("");
+const toastType = ref("error"); // "error" | "success"
+let toastTimer = null;
+
+function showToast(message, type = "error") {
+  toastMessage.value = message;
+  toastType.value = type;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastMessage.value = "";
+    toastTimer = null;
+  }, 4000);
+}
+
+function showConfirm(message) {
+  return new Promise((resolve) => {
+    confirmDialog.value = { message, resolve };
+  });
+}
+
+function confirmDialogAccept() {
+  if (confirmDialog.value) {
+    confirmDialog.value.resolve(true);
+    confirmDialog.value = null;
+  }
+}
+
+function confirmDialogCancel() {
+  if (confirmDialog.value) {
+    confirmDialog.value.resolve(false);
+    confirmDialog.value = null;
+  }
+}
+// Shared FIFO queues on dataSourceStore so DataSourceModal and InputBar
+// stay synchronized when the modal is closed or reopened.
+const pendingWorksheet = computed(() => store.pendingWorksheets[0] || null);
+const pendingAgent = computed(() => store.pendingAgents[0] || null);
 
 function handoffToAgent(pending) {
   if (!pending?.sourceId) return;
@@ -444,17 +630,12 @@ function handoffToAgent(pending) {
     sourceId: pending.sourceId,
     filename: pending.filename,
   };
-  pendingWorksheets.value = pendingWorksheets.value.filter(
-    (p) => p.sourceId !== pending.sourceId,
-  );
-  pendingAgents.value = pendingAgents.value.filter(
-    (p) => p.sourceId !== pending.sourceId,
-  );
+  store.removePendingBySourceId(pending.sourceId);
   emit("close");
 }
 
 function dismissPendingAgent() {
-  pendingAgents.value.shift();
+  store.shiftPendingAgent();
 }
 const isImportingSheet = ref(false);
 const isUploading = ref(false);
@@ -512,109 +693,334 @@ const defaultSQLSourceForm = (sourceType = "") => {
 
 const newSource = ref(defaultSQLSourceForm());
 
+function handleKeydown(event) {
+  if (event.key !== "Escape" || !props.open) return;
+  if (confirmDialog.value) {
+    confirmDialogCancel();
+    return;
+  }
+  if (importingSource.value) {
+    importingSource.value = null;
+    importCatalog.value = [];
+    importError.value = "";
+    return;
+  }
+  emit("close");
+}
+
 watch(
   () => props.open,
   async (open) => {
-    if (open && store.sourceTypes.length === 0) {
-      await store.fetchSourceTypes();
-    }
-    if (!open) {
-      // The component stays mounted (parents toggle the open prop), so
-      // closing via overlay/× must reset picker state: a stale
-      // pendingWorksheet/pendingAgent would resurrect on reopen.
-      pendingWorksheets.value = [];
-      pendingAgents.value = [];
+    if (open) {
+      window.addEventListener("keydown", handleKeydown);
+      if (store.sourceTypes.length === 0) {
+        try {
+          await store.fetchSourceTypes();
+        } catch (err) {
+          showToast("加载数据源类型失败：" + (err?.message || "请稍后重试"));
+        }
+      }
+    } else {
+      window.removeEventListener("keydown", handleKeydown);
       isImportingSheet.value = false;
     }
   },
 );
 
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+  if (toastTimer) clearTimeout(toastTimer);
+});
+
+function clearDiscoveryState() {
+  discoveredObjects.value = [];
+  discoverSearch.value = "";
+  discoverError.value = "";
+  isDiscovering.value = false;
+}
+
+function objectIdentityKey(entry) {
+  return `${String(entry?.schema || "").toLowerCase()}.${String(entry?.name || "").toLowerCase()}#${String(entry?.kind || "table").toLowerCase()}`;
+}
+
+function isInAllowlist(entry) {
+  const targetKey = objectIdentityKey(entry);
+  return newSource.value.allowlist.some(
+    (item) => objectIdentityKey(item) === targetKey,
+  );
+}
+
+function toggleAllowlistObject(entry) {
+  const targetKey = objectIdentityKey(entry);
+  const cleaned = newSource.value.allowlist.filter(
+    (item) => item.schema || item.name || item.kind,
+  );
+  const idx = cleaned.findIndex(
+    (item) => objectIdentityKey(item) === targetKey,
+  );
+  if (idx >= 0) {
+    cleaned.splice(idx, 1);
+  } else {
+    cleaned.push({
+      schema: entry.schema,
+      name: entry.name,
+      kind: entry.kind || "table",
+    });
+  }
+  newSource.value.allowlist =
+    cleaned.length > 0 ? cleaned : [{ schema: "", name: "", kind: "" }];
+}
+
+async function handleDiscoverObjects() {
+  if (!newSource.value.source_type) {
+    discoverError.value = "请先选择数据库类型";
+    return;
+  }
+  isDiscovering.value = true;
+  discoverError.value = "";
+  try {
+    const securityField = selectedSourceType.value?.security_mode_field || "";
+    const result = await store.discoverSourceObjects({
+      sourceId: editingSourceId.value || "",
+      sourceType: newSource.value.source_type,
+      config: {
+        ...newSource.value,
+        security_mode_field: securityField,
+      },
+    });
+    const objects = Array.isArray(result?.data?.objects)
+      ? result.data.objects
+      : [];
+    discoveredObjects.value = objects;
+    if (objects.length === 0) {
+      discoverError.value =
+        "连接成功，但未探测到当前账号有读取权限的非系统表或视图";
+    }
+  } catch (err) {
+    discoverError.value =
+      "探测失败：" + (err?.message || "请检查连接参数与网络权限");
+  } finally {
+    isDiscovering.value = false;
+  }
+}
+
+function toggleCreateForm() {
+  clearDiscoveryState();
+  if (showCreateForm.value) {
+    showCreateForm.value = false;
+    editingSourceId.value = "";
+    createError.value = "";
+    newSource.value = defaultSQLSourceForm();
+    return;
+  }
+  editingSourceId.value = "";
+  createError.value = "";
+  newSource.value = defaultSQLSourceForm();
+  showCreateForm.value = true;
+}
+
+function openEditSource(ds) {
+  clearDiscoveryState();
+  const typeMeta = configurableSQLSourceTypes.value.find(
+    (t) => t.source_type === ds.source_type,
+  );
+  const secField = typeMeta?.security_mode_field || "";
+  const rawAllowlist = Array.isArray(ds.config?.allowlist)
+    ? ds.config.allowlist
+    : [];
+  editingSourceId.value = ds.id;
+  createError.value = "";
+  newSource.value = {
+    name: ds.name || "",
+    source_type: ds.source_type || "",
+    host: ds.config?.host || "",
+    port: ds.config?.port || 0,
+    database_name: ds.config?.database_name || "",
+    security_mode: secField ? ds.config?.[secField] || "" : "",
+    username: ds.config?.username || "",
+    password: "",
+    allowlist:
+      rawAllowlist.length > 0
+        ? rawAllowlist.map((entry) => ({
+            schema: entry.schema || "",
+            name: entry.name || "",
+            kind: entry.kind || "",
+          }))
+        : [{ schema: "", name: "", kind: "" }],
+  };
+  showCreateForm.value = true;
+}
+
 function resetSourceTypeFields() {
+  if (editingSourceId.value) return;
+  clearDiscoveryState();
   newSource.value = defaultSQLSourceForm(newSource.value.source_type);
 }
 
-async function handleCreateSource() {
+async function handleSaveSource() {
   creating.value = true;
   createError.value = "";
+  const securityField = selectedSourceType.value?.security_mode_field || "";
   try {
-    await store.createSQLSource(
-      newSource.value.name,
-      newSource.value.source_type,
-      {
+    if (editingSourceId.value) {
+      await store.updateSQLSource(editingSourceId.value, newSource.value.name, {
         ...newSource.value,
-        security_mode_field:
-          selectedSourceType.value?.security_mode_field || "",
-      },
-    );
+        security_mode_field: securityField,
+      });
+      showToast("数据库连接已更新", "success");
+    } else {
+      await store.createSQLSource(
+        newSource.value.name,
+        newSource.value.source_type,
+        {
+          ...newSource.value,
+          security_mode_field: securityField,
+        },
+      );
+      showToast("数据库连接已保存", "success");
+    }
     showCreateForm.value = false;
+    editingSourceId.value = "";
     newSource.value = defaultSQLSourceForm();
+    clearDiscoveryState();
   } catch (err) {
     // Keep the form open with the entered values so the failure is visible
     // and fixable instead of silently discarding the input.
     createError.value =
-      "创建连接失败：" + (err?.message || "请检查连接配置后重试");
+      (editingSourceId.value ? "更新连接失败：" : "创建连接失败：") +
+      (err?.message || "请检查连接配置后重试");
   } finally {
     creating.value = false;
   }
 }
 
 async function handleRemoveSessionSource(source) {
-  if (confirm(`确定要移除 ${source.display_name} 吗？`)) {
+  const confirmed = await showConfirm(`确定要移除 ${source.display_name} 吗？`);
+  if (!confirmed) return;
+  busySourceId.value = source.source_object_key;
+  try {
     await store.removeSessionSource(
       props.sessionId,
       source.source_id,
       source.source_object_key,
     );
+  } catch (err) {
+    showToast("移除数据源失败：" + (err?.message || "请稍后重试"));
+  } finally {
+    busySourceId.value = "";
   }
 }
 
 async function handleDeleteWorkspaceSource(ds) {
-  if (confirm(`确定要删除连接 ${ds.name} 吗？`)) {
+  const confirmed = await showConfirm(`确定要删除连接 ${ds.name} 吗？`);
+  if (!confirmed) return;
+  busySourceId.value = ds.id;
+  try {
     await store.deleteWorkspaceSource(ds.id);
+  } catch (err) {
+    showToast("删除连接失败：" + (err?.message || "请稍后重试"));
+  } finally {
+    busySourceId.value = "";
   }
 }
 
 async function handleTestSource(ds) {
-  const result = await store.testConnection(ds.id);
-  alert(
-    result.ui_summary || (result.success ? "连接测试成功" : "连接测试失败"),
-  );
+  busySourceId.value = ds.id;
+  try {
+    const result = await store.testConnection(ds.id);
+    if (!result?.success) {
+      showToast(
+        result?.error || result?.ui_summary || "连接测试失败",
+        "error",
+      );
+    } else {
+      const missingObjects = Array.isArray(result.objects)
+        ? result.objects.filter((obj) => obj && obj.exists === false)
+        : [];
+      if (missingObjects.length > 0) {
+        const names = missingObjects
+          .map((obj) =>
+            obj.schema ? `${obj.schema}.${obj.name}` : obj.name,
+          )
+          .filter(Boolean)
+          .join("、");
+        showToast(
+          `连接已连通，但以下白名单对象不存在或无权限：${names}`,
+          "error",
+        );
+      } else {
+        showToast(result.ui_summary || "连接测试成功", "success");
+      }
+    }
+    store.fetchWorkspaceDataSources().catch(() => {});
+  } catch (err) {
+    showToast("连接测试失败：" + (err?.message || "请稍后重试"));
+  } finally {
+    busySourceId.value = "";
+  }
 }
 
 async function openImportFor(ds) {
   importingSource.value = ds;
   importCatalog.value = [];
   importError.value = "";
-  const result = await store.fetchSourceCatalog(ds.id);
-  if (result?.ok === false) {
-    importError.value = result.error || "加载可绑定对象失败";
-  } else {
-    importCatalog.value = result.data || [];
+  loadingCatalog.value = true;
+  try {
+    const result = await store.fetchSourceCatalog(ds.id);
+    if (result?.ok === false) {
+      importError.value = result.error || "加载可绑定对象失败";
+    } else {
+      const objects = result?.data?.objects;
+      importCatalog.value = Array.isArray(objects)
+        ? objects
+        : Array.isArray(result?.data)
+          ? result.data
+          : [];
+    }
+  } catch (err) {
+    importError.value = err?.message || "加载可绑定对象失败";
+  } finally {
+    loadingCatalog.value = false;
   }
 }
 
 async function handleImport(sourceId, schema, name) {
   isImporting.value = true;
+  importError.value = "";
   try {
+    const sessionId = props.sessionId || (await ensureSession());
     const result = await store.importFromSource(
       sourceId,
-      props.sessionId,
+      sessionId,
       schema,
       name,
     );
     if (result?.ok === false) {
       throw new Error(result.error || "绑定失败");
     }
+    const objectLabel = schema ? `${schema}.${name}` : name;
+    const sourceName = importingSource.value?.name || "实时数据源";
+    agentStore.addMessage({
+      type: "user",
+      content: `🔗 已绑定实时数据源: ${sourceName} (${objectLabel})`,
+    });
     importingSource.value = null;
+    currentTab.value = "active";
     emit("close");
   } catch (err) {
-    importError.value = "绑定失败：" + err.message;
+    importError.value = "绑定失败：" + (err?.message || "绑定失败");
   } finally {
     isImporting.value = false;
   }
 }
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
 
 async function handleFileUpload(e) {
   const files = Array.from(e.target.files || []);
@@ -623,7 +1029,7 @@ async function handleFileUpload(e) {
   const rejectedFiles = files.filter((file) => file.size > MAX_FILE_SIZE);
   if (rejectedFiles.length > 0) {
     const names = rejectedFiles.map((file) => file.name).join("、");
-    alert(
+    showToast(
       `以下文件超过 ${MAX_FILE_SIZE / 1024 / 1024} MB 上限，已被跳过：${names}`,
     );
   }
@@ -637,37 +1043,30 @@ async function handleFileUpload(e) {
       // Per-file errors must not abort the remaining uploads; report each
       // file's outcome independently.
       try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const response = await fetch(
-          `/api/upload?session_id=${encodeURIComponent(sessionId)}`,
-          {
-            method: "POST",
-            headers: agentStore.token
-              ? { Authorization: `Bearer ${agentStore.token}` }
-              : {},
-            body: formData,
-          },
-        );
-        if (!response.ok) {
-          throw new Error((await response.text()) || `HTTP ${response.status}`);
-        }
-        const data = await response.json().catch(() => null);
+        const data = await store.uploadFile(sessionId, file);
         if (data?.ingest_status === "worksheet_selection_required") {
-          pendingWorksheets.value.push({
+          store.enqueuePendingWorksheet({
             sourceId: data.source_id,
             sessionId,
             filename: file.name,
             sheets: data.worksheets || [],
           });
+          agentStore.addMessage({
+            type: "user",
+            content: `📎 ${file.name} 已上传（包含多个工作表，请选择要导入的表）`,
+          });
           currentTab.value = "active";
           continue;
         }
         if (data?.ingest_status === "needs_agent") {
-          pendingAgents.value.push({
+          store.enqueuePendingAgent({
             sourceId: data.source_id,
             filename: file.name,
             reason: data.import_error || "结构较复杂",
+          });
+          agentStore.addMessage({
+            type: "user",
+            content: `📎 ${file.name} 已上传（结构较复杂，无法直接导入）`,
           });
           currentTab.value = "active";
           continue;
@@ -677,6 +1076,10 @@ async function handleFileUpload(e) {
           // "上传失败".
           throw new Error(data.message || "文件已上传，但导入失败");
         }
+        agentStore.addMessage({
+          type: "user",
+          content: `📎 已添加数据源: ${file.name} (${formatFileSize(file.size)})`,
+        });
       } catch (err) {
         failures.push(`${file.name}: ${err.message}`);
       }
@@ -686,10 +1089,12 @@ async function handleFileUpload(e) {
       currentTab.value = "active";
     }
     if (failures.length > 0) {
-      alert(`以下文件未能导入：\n${failures.join("\n")}`);
+      showToast(`以下文件未能导入：\n${failures.join("\n")}`);
+    } else if (pendingWorksheet.value === null && pendingAgent.value === null) {
+      showToast("文件已成功导入当前会话", "success");
     }
   } catch (err) {
-    alert(`上传失败：${err.message}`);
+    showToast(`上传失败：${err.message}`);
   } finally {
     isUploading.value = false;
     e.target.value = "";
@@ -712,30 +1117,41 @@ async function handleSelectWorksheet(sheet) {
       throw new Error(result.error || "导入失败");
     }
     if (result?.ingest_status === "needs_agent") {
-      pendingAgents.value.push({
+      store.enqueuePendingAgent({
         sourceId: pending.sourceId,
         filename: pending.filename,
         reason: result.import_error || "结构较复杂",
       });
-      pendingWorksheets.value.shift();
+      store.shiftPendingWorksheet();
       return;
     }
     if (result?.ingest_status !== "success") {
       // Only an explicit success status means the sheet was imported.
       throw new Error(result?.message || "导入失败");
     }
-    pendingWorksheets.value.shift();
+    agentStore.addMessage({
+      type: "user",
+      content: `📎 已导入工作表「${sheet}」（${pending.filename}）`,
+    });
+    store.shiftPendingWorksheet();
     // importFromSource refreshes session sources on its success path; no
     // second identical GET is needed here.
   } catch (err) {
-    alert("导入工作表失败：" + err.message);
+    showToast("导入工作表失败：" + err.message);
   } finally {
     isImportingSheet.value = false;
   }
 }
 
 function cancelWorksheetSelection() {
-  pendingWorksheets.value.shift();
+  store.shiftPendingWorksheet();
+}
+
+function handleDrop(e) {
+  const files = e.dataTransfer?.files;
+  if (!files || files.length === 0) return;
+  // Create a synthetic event matching the handleFileUpload signature
+  handleFileUpload({ target: { files, value: "" } });
 }
 </script>
 
@@ -1186,5 +1602,205 @@ function cancelWorksheetSelection() {
 
 .mt-4 {
   margin-top: 16px;
+}
+
+.confirm-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background: rgba(17, 24, 39, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1100;
+}
+
+.confirm-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 24px;
+  max-width: 400px;
+  width: 90%;
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.15);
+}
+
+.confirm-message {
+  font-size: 0.95rem;
+  color: var(--text-main);
+  margin: 0 0 20px 0;
+  line-height: 1.5;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.toast-banner {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1200;
+  padding: 10px 20px;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  max-width: 600px;
+  word-break: break-word;
+}
+
+.toast-banner.error {
+  background: #fef2f2;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #b91c1c;
+}
+
+.toast-banner.success {
+  background: #f0fdf4;
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  color: #15803d;
+}
+
+.toast-close {
+  background: transparent;
+  border: none;
+  font-size: 1.1rem;
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.6;
+  padding: 0 2px;
+}
+
+.toast-close:hover {
+  opacity: 1;
+}
+
+.error-banner {
+  background: #fef2f2;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #b91c1c;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  margin-bottom: 12px;
+}
+
+.upload-progress-box {
+  max-width: 340px;
+  margin: 0 auto 18px;
+  text-align: left;
+}
+
+.upload-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  color: var(--text-sub);
+  margin-bottom: 6px;
+}
+
+.upload-progress-track {
+  height: 8px;
+  background: var(--border-subtle);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  background: var(--primary-blue);
+  transition: width 0.15s ease;
+}
+
+.upload-btn-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.catalog-loading,
+.catalog-empty {
+  padding: 24px 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+.allowlist-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.allowlist-header h5 {
+  margin: 0;
+}
+
+.discover-picker {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  background: var(--bg-app);
+}
+
+.discover-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.discover-count {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.discover-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.discover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.84rem;
+}
+
+.discover-item:hover {
+  background: var(--bg-card-hover);
+}
+
+.discover-name {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.discover-kind {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--border-subtle);
+  color: var(--text-sub);
 }
 </style>

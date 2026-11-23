@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
-import { sanitizeReportHTML } from "./sanitize";
+import { sanitizeMarkdownHTML, sanitizeReportHTML } from "./sanitize";
 
 describe("sanitizeReportHTML", () => {
   let cleanup = {};
@@ -194,5 +194,87 @@ describe("sanitizeReportHTML", () => {
         ).not.toContain(unwanted);
       }
     }
+  });
+
+  it("strips CSS comment and hex-escape bypasses in inline styles and <style>", () => {
+    const html = `<!DOCTYPE html><html><head><style>
+      .a { background: u/*x*/rl('https://evil.example/1.png'); color: #111; }
+      .b { background: \\75rl('https://evil.example/2.png'); }
+      \\40import 'https://evil.example/3.css';
+    </style></head><body>
+      <div style="background: \\75rl(https://evil.example/4.png); color: red">ok</div>
+    </body></html>`;
+
+    const sanitized = sanitizeReportHTML(html);
+    expect(sanitized).not.toContain("evil.example");
+    expect(sanitized).not.toContain("url(");
+    expect(sanitized).toContain("color: #111");
+  });
+
+  it("prevents DOM clobbering via name, strips prefetch links, and protects runtime data-* attrs", () => {
+    const html = `<!DOCTYPE html><html><head>
+      <link rel="prefetch" href="/api/auth/logout">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <meta name="echarts" content="evil">
+    </head><body>
+      <img name="echarts" src="/assets/logo.png">
+      <div data-block-id="b1" data-codex-bound="1" data-fragment-index="99" data-evil="x">safe</div>
+    </body></html>`;
+
+    const sanitized = sanitizeReportHTML(html);
+    expect(sanitized).not.toContain("prefetch");
+    expect(sanitized).not.toContain("/api/auth/logout");
+    expect(sanitized).toContain('name="viewport"');
+    expect(sanitized).toContain('content="width=device-width, initial-scale=1.0"');
+    expect(sanitized).not.toContain('name="echarts"');
+    expect(sanitized).toContain('data-block-id="b1"');
+    expect(sanitized).not.toContain("data-codex-bound");
+    expect(sanitized).not.toContain("data-fragment-index");
+    expect(sanitized).not.toContain("data-evil");
+  });
+});
+
+describe("sanitizeMarkdownHTML", () => {
+  let cleanup = {};
+
+  beforeEach(() => {
+    const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+      url: "http://localhost/",
+    });
+    cleanup.window = global.window;
+    cleanup.document = global.document;
+    cleanup.DOMParser = global.DOMParser;
+    cleanup.NodeFilter = global.NodeFilter;
+    global.window = dom.window;
+    global.document = dom.window.document;
+    global.DOMParser = dom.window.DOMParser;
+    global.NodeFilter = dom.window.NodeFilter;
+  });
+
+  afterEach(() => {
+    global.window = cleanup.window;
+    global.document = cleanup.document;
+    global.DOMParser = cleanup.DOMParser;
+    global.NodeFilter = cleanup.NodeFilter;
+  });
+
+  it("removes scripts, event handlers, and javascript: links while allowing language-* code classes", () => {
+    const input = `
+      <div class="error-card" onclick="alert(1)">hello</div>
+      <script>alert(2)</script>
+      <a href="javascript:alert(3)">bad</a>
+      <a href="https://example.com/docs">good</a>
+      <pre><code class="language-python evil-class">print(1)</code></pre>
+    `;
+
+    const sanitized = sanitizeMarkdownHTML(input);
+    expect(sanitized).not.toContain("<script");
+    expect(sanitized).not.toContain("onclick");
+    expect(sanitized).not.toContain("javascript:");
+    expect(sanitized).not.toContain("error-card");
+    expect(sanitized).not.toContain("evil-class");
+    expect(sanitized).toContain('class="language-python"');
+    expect(sanitized).toContain('rel="noopener noreferrer"');
+    expect(sanitized).toContain('target="_blank"');
   });
 });

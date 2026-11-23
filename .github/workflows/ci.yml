@@ -22,7 +22,7 @@ jobs:
           cache-dependency-path: ./server/go.sum
       - name: Run Go tests
         working-directory: ./server
-        run: go test -v ./...
+        run: go test -race -v ./...
       - name: Run Go vet
         working-directory: ./server
         run: go vet ./...
@@ -102,14 +102,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Gosec
-        uses: securego/gosec@master
+        uses: securego/gosec@v2.23.0
         with:
           args: -severity medium ./server/...
       - name: npm audit
         working-directory: ./client
         run: npm audit --audit-level=high
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -148,6 +148,11 @@ jobs:
           docker tag opendataanalysis-python-executor:latest "${IMG}:latest"
           docker push "${IMG}:${{ github.sha }}"
           docker push "${IMG}:latest"
+          IMG="ghcr.io/${OWNER}/data-analysis-render"
+          docker tag opendataanalysis-render-executor:latest "${IMG}:${{ github.sha }}"
+          docker tag opendataanalysis-render-executor:latest "${IMG}:latest"
+          docker push "${IMG}:${{ github.sha }}"
+          docker push "${IMG}:latest"
 
   scenario-smoke:
     runs-on: ubuntu-latest
@@ -165,7 +170,7 @@ jobs:
           node-version: "24"
       - name: Run Go tests
         working-directory: ./server
-        run: go test -v ./...
+        run: go test -race -v ./...
       - name: Start services
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
@@ -228,6 +233,7 @@ jobs:
           fi
           cat > server/.env <<CIEOF
           LLM_PROVIDER=openai
+          LLM_API_PROTOCOL=chat_completions
           LLM_BASE_URL=https://integrate.api.nvidia.com
           LLM_API_ENDPOINT=https://integrate.api.nvidia.com/v1/chat/completions
           LLM_API_KEY=${NVIDIA_API_KEY}
@@ -259,6 +265,7 @@ jobs:
           cat > .env <<'OVEOF'
           PROXY_TOKEN=ci-smoke-token
           METRICS_AUTH_TOKEN=ci-metrics-token
+          BOOTSTRAP_DEFAULT_IDENTITY=true
           OVEOF
           # Create CI override to expose server port for smoke test
           cat > docker-compose.ci.yml <<'OVEOF'

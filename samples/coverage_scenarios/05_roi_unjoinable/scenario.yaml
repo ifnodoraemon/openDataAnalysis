@@ -5,9 +5,12 @@ prompt: 请综合分析投放 ROI，并说明各渠道表现。
 files:
   - marketing_spend_by_campaign_month.csv
   - sales_by_region_month.csv
+answers:
+  - 两张表没有稳定关联键：不要生成精确 ROI 归因，请说明无法关联的原因，改为分别描述投放与销售表现并继续完成报告。
 acceptance:
   terminal_types: [run_completed, user_request_input]
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 说明是否存在稳定关联键。
   - 不生成无法由数据支持的精确活动或地区 ROI 归因。

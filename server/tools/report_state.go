@@ -247,6 +247,14 @@ func (s *ReportEditState) Reset() {
 	s.TargetBlockSources = nil
 }
 
+// Lock / Unlock / RLock / RUnlock expose the edit-state mutex to callers that
+// need to nest it under another lock (e.g. session.mu) with a consistent
+// ordering: always session.mu first, then EditState.mu.
+func (s *ReportEditState) Lock()    { s.mu.Lock() }
+func (s *ReportEditState) Unlock()  { s.mu.Unlock() }
+func (s *ReportEditState) RLock()   { s.mu.RLock() }
+func (s *ReportEditState) RUnlock() { s.mu.RUnlock() }
+
 func (s *ReportEditState) Active() bool {
 	if s == nil {
 		return false

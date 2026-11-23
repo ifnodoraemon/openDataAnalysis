@@ -547,9 +547,10 @@ func (c *FileUploadConnector) Import(ctx context.Context, req SourceImportReques
 		}
 	}
 
+	upstreamObject := strings.TrimSpace(req.Worksheet)
 	preSnapshot, err := c.Sources.BeginSnapshotImport(
 		ctx, req.SessionID, ds.ID,
-		string(domain.SourceTypeFileUpload), "", "",
+		string(domain.SourceTypeFileUpload), "", upstreamObject,
 	)
 	if err != nil {
 		return nil, err
@@ -570,7 +571,7 @@ func (c *FileUploadConnector) Import(ctx context.Context, req SourceImportReques
 		SourceID:          ds.ID,
 		UpstreamKind:      string(domain.SourceTypeFileUpload),
 		UpstreamSchema:    "",
-		UpstreamObject:    "",
+		UpstreamObject:    upstreamObject,
 		AnalysisTableName: tableName,
 		RowCount:          rowCount,
 		ColCount:          colCount,

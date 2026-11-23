@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/ifnodoraemon/openDataAnalysis/config"
+	"golang.org/x/time/rate"
 )
 
 func TestGetClientIPUntrustedPeerIgnoresForwardedHeaders(t *testing.T) {
@@ -169,4 +171,27 @@ func TestIPRateLimitMiddleware(t *testing.T) {
 	if rrOther.Code != http.StatusOK {
 		t.Fatalf("expected 200 for different IP, got %d", rrOther.Code)
 	}
+}
+
+func TestRateLimiterMapBoundsKeysAndStops(t *testing.T) {
+	t.Parallel()
+
+	m := NewRateLimiterMapWithOptions(rate.Limit(10), 10, time.Minute, 3)
+	defer m.Stop()
+
+	m.getLimiter("ip1")
+	m.getLimiter("ip2")
+	m.getLimiter("ip3")
+	m.getLimiter("ip4")
+
+	m.mu.Lock()
+	count := len(m.limiters)
+	m.mu.Unlock()
+	if count > 3 {
+		t.Fatalf("expected rate limiter map keys bounded at 3, got %d", count)
+	}
+
+	// Idempotent Stop must not panic.
+	m.Stop()
+	m.Stop()
 }

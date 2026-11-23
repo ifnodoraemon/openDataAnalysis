@@ -8,30 +8,32 @@ import (
 )
 
 type GovernanceInspection struct {
-	WorkspaceID        string                       `json:"workspace_id"`
-	SessionID          string                       `json:"session_id"`
-	SourceCount        int                          `json:"source_count"`
-	SemanticAssetCount int                          `json:"semantic_asset_count"`
-	Sources            []GovernanceSourceSummary    `json:"sources"`
-	ProfileWarnings    []GovernanceProfileWarning   `json:"profile_warnings"`
-	ObservationErrors  []GovernanceObservationError `json:"observation_errors"`
-	GeneratedAt        time.Time                    `json:"generated_at"`
+	WorkspaceID                 string                       `json:"workspace_id"`
+	SessionID                   string                       `json:"session_id"`
+	SourceCount                 int                          `json:"source_count"`
+	SemanticAssetCount          int                          `json:"semantic_asset_count"`
+	CandidateSemanticAssetCount int                          `json:"candidate_semantic_asset_count"`
+	Sources                     []GovernanceSourceSummary    `json:"sources"`
+	ProfileWarnings             []GovernanceProfileWarning   `json:"profile_warnings"`
+	ObservationErrors           []GovernanceObservationError `json:"observation_errors"`
+	GeneratedAt                 time.Time                    `json:"generated_at"`
 }
 
 type GovernanceSourceSummary struct {
-	SourceID           string `json:"source_id"`
-	SourceObjectKey    string `json:"source_object_key"`
-	AnalysisTableName  string `json:"analysis_table_name"`
-	SourceType         string `json:"source_type"`
-	SnapshotStatus     string `json:"snapshot_status"`
-	ProfileStatus      string `json:"profile_status"`
-	ProfileID          string `json:"profile_id,omitempty"`
-	SchemaSignature    string `json:"schema_signature,omitempty"`
-	RowCount           int    `json:"row_count"`
-	ColumnCount        int    `json:"column_count"`
-	ProfileMode        string `json:"profile_mode"`
-	ImportTruncated    bool   `json:"import_truncated"`
-	SemanticAssetCount int    `json:"semantic_asset_count"`
+	SourceID                    string `json:"source_id"`
+	SourceObjectKey             string `json:"source_object_key"`
+	AnalysisTableName           string `json:"analysis_table_name"`
+	SourceType                  string `json:"source_type"`
+	SnapshotStatus              string `json:"snapshot_status"`
+	ProfileStatus               string `json:"profile_status"`
+	ProfileID                   string `json:"profile_id,omitempty"`
+	SchemaSignature             string `json:"schema_signature,omitempty"`
+	RowCount                    int    `json:"row_count"`
+	ColumnCount                 int    `json:"column_count"`
+	ProfileMode                 string `json:"profile_mode"`
+	ImportTruncated             bool   `json:"import_truncated"`
+	SemanticAssetCount          int    `json:"semantic_asset_count"`
+	CandidateSemanticAssetCount int    `json:"candidate_semantic_asset_count"`
 }
 
 type GovernanceProfileWarning struct {
@@ -66,6 +68,7 @@ func (s *SourceService) InspectSessionGovernance(ctx context.Context, workspaceI
 	}
 	inspection.SourceCount = len(sources)
 	seenAssets := map[string]bool{}
+	seenCandidateAssets := map[string]bool{}
 	for _, source := range sources {
 		summary := GovernanceSourceSummary{
 			SourceID:          source.SourceID,
@@ -103,6 +106,19 @@ func (s *SourceService) InspectSessionGovernance(ctx context.Context, workspaceI
 							}
 							seenAssets[asset.ID] = true
 							inspection.SemanticAssetCount++
+						}
+						if matched, matchErr := s.MatchSemanticAssetsForProfile(ctx, workspaceID, profile); matchErr == nil {
+							for _, item := range matched {
+								if item.Asset.ID == "" || item.Asset.ID != strings.TrimSpace(item.Asset.ID) {
+									continue
+								}
+								summary.CandidateSemanticAssetCount++
+								if seenCandidateAssets[item.Asset.ID] {
+									continue
+								}
+								seenCandidateAssets[item.Asset.ID] = true
+								inspection.CandidateSemanticAssetCount++
+							}
 						}
 					} else {
 						inspection.ObservationErrors = append(inspection.ObservationErrors, GovernanceObservationError{

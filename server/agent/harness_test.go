@@ -17,7 +17,9 @@ import (
 // retryableToolExec 测试
 // ——————————————————————————————————————————————
 
-type mockRegistry struct {
+type scriptedRetryTool struct {
+	name    string
+	cap     tools.ToolCapability
 	calls   int
 	results []struct {
 		result string
@@ -25,32 +27,63 @@ type mockRegistry struct {
 	}
 }
 
-func (m *mockRegistry) Execute(name string, args json.RawMessage) (string, error) {
-	if m.calls < len(m.results) {
-		r := m.results[m.calls]
-		m.calls++
-		return r.result, r.err
+func (t *scriptedRetryTool) Name() string        { return t.name }
+func (t *scriptedRetryTool) Description() string { return "scripted retry test tool" }
+func (t *scriptedRetryTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+func (t *scriptedRetryTool) Capability() tools.ToolCapability { return t.cap }
+func (t *scriptedRetryTool) Execute(json.RawMessage) (string, error) {
+	idx := t.calls
+	t.calls++
+	if idx < len(t.results) {
+		return t.results[idx].result, t.results[idx].err
 	}
-	m.calls++
-	return "", errors.New("unexpected call")
+	return `{"ok":true}`, nil
 }
 
-// newMockRegistryWithSeq 创建一个按顺序返回结果的 mock（直接用 tools.Registry 包装）
-// 为避免依赖 tools.Registry 内部，改用一个简单的 adapter
-type retryTestRegistry struct {
-	calls   int
-	results []struct {
-		result string
-		err    error
+func TestRetryableToolExecRetriesOnlyIdempotentTransientFailures(t *testing.T) {
+	t.Parallel()
+
+	observeTool := &scriptedRetryTool{
+		name: "observe_tool",
+		cap:  tools.ToolCapability{Mode: "observe"},
+		results: []struct {
+			result string
+			err    error
+		}{
+			{err: &httpStatusError{StatusCode: 503}},
+			{result: `{"ok":true}`},
+		},
+	}
+	reg := tools.NewRegistry()
+	reg.Register(observeTool)
+
+	got, err := retryableToolExec(context.Background(), reg, "observe_tool", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("expected transient failure on observe tool to retry and succeed, got %v", err)
+	}
+	if got != `{"ok":true}` || observeTool.calls != 2 {
+		t.Fatalf("expected 2 calls and ok result, got calls=%d result=%q", observeTool.calls, got)
+	}
+
+	nonIdempotentAction := &scriptedRetryTool{
+		name: "action_tool",
+		cap:  tools.ToolCapability{Mode: "action", Idempotent: false},
+		results: []struct {
+			result string
+			err    error
+		}{
+			{err: &httpStatusError{StatusCode: 503}},
+			{result: `{"ok":true}`},
+		},
+	}
+	reg2 := tools.NewRegistry()
+	reg2.Register(nonIdempotentAction)
+	if _, err := retryableToolExec(context.Background(), reg2, "action_tool", json.RawMessage(`{}`)); err == nil || nonIdempotentAction.calls != 1 {
+		t.Fatalf("expected non-idempotent action tool not to retry, calls=%d err=%v", nonIdempotentAction.calls, err)
 	}
 }
-
-func (r *retryTestRegistry) toToolsRegistry() *tools.Registry {
-	return nil // 占位，不实际用于此测试
-}
-
-// 由于 retryableToolExec 依赖 *tools.Registry，我们需要一个可控版本。
-// 直接测试 isRetryableToolError 和公共逻辑，registry 集成测试留给 worker_test.go。
 
 func TestIsRetryableToolError(t *testing.T) {
 	t.Parallel()

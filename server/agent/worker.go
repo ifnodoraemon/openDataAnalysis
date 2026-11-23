@@ -73,6 +73,7 @@ func init() {
 			Memory:          memory,
 			Subgoals:        subgoals,
 			Children:        children,
+			ReportState:     ctx.ReportState,
 		}
 	})
 }
@@ -85,6 +86,15 @@ type ManageSubgoalsTool struct {
 
 func (t *ManageSubgoalsTool) SetEventEmitter(emit func(RuntimeEvent)) {
 	t.EmitFunc = emit
+}
+
+func (t *ManageSubgoalsTool) CloneForRun() tools.Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.EmitFunc = nil
+	return &clone
 }
 
 func (t *ManageSubgoalsTool) Name() string {
@@ -249,7 +259,8 @@ type DelegateTaskTool struct {
 	Subgoals        *SubgoalManager
 	// Children holds delegated conversations, so a follow-up instruction can
 	// continue one instead of starting over.
-	Children *ChildAgentRegistry
+	Children    *ChildAgentRegistry
+	ReportState *tools.ReportState
 }
 
 type delegateTraceItem struct {
@@ -263,6 +274,16 @@ func (t *DelegateTaskTool) SetEventEmitter(emit func(RuntimeEvent)) {
 
 func (t *DelegateTaskTool) SetExecutionContext(ctx context.Context) {
 	t.ParentContext = ctx
+}
+
+func (t *DelegateTaskTool) CloneForRun() tools.Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.EmitFunc = nil
+	clone.ParentContext = nil
+	return &clone
 }
 
 func (t *DelegateTaskTool) Name() string {
@@ -318,7 +339,7 @@ func (t *DelegateTaskTool) Parameters() json.RawMessage {
 
 func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 	if t.RegistryFactory == nil {
-		return delegateToolFailure("", "", "", nil, "", "delegate_registry_missing", "delegate registry factory is not configured", nil)
+		return t.delegateToolFailure("", "", "", nil, "", "delegate_registry_missing", "delegate registry factory is not configured", nil)
 	}
 
 	var payload struct {
@@ -331,7 +352,7 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 		GoalID          string   `json:"goal_id"`
 	}
 	if err := jsoncontract.Decode(args, &payload); err != nil {
-		return delegateToolFailure("", "", "", nil, "", "invalid_arguments", fmt.Sprintf("invalid arguments: %v", err), nil)
+		return t.delegateToolFailure("", "", "", nil, "", "invalid_arguments", fmt.Sprintf("invalid arguments: %v", err), nil)
 	}
 	if payload.Action == "" {
 		payload.Action = "start"
@@ -343,14 +364,14 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 	var resumed *ChildAgent
 	if payload.Action == "continue" {
 		if t.Children == nil {
-			return delegateToolFailure("", "", payload.TaskInstruction, nil, "", "subagent_store_missing", "delegated conversations are not available in this session", nil)
+			return t.delegateToolFailure("", "", payload.TaskInstruction, nil, "", "subagent_store_missing", "delegated conversations are not available in this session", nil)
 		}
 		if strings.TrimSpace(payload.SubagentID) == "" {
-			return delegateToolFailure("", "", payload.TaskInstruction, nil, "", "missing_subagent_id", "subagent_id is required for action=continue", nil)
+			return t.delegateToolFailure("", "", payload.TaskInstruction, nil, "", "missing_subagent_id", "subagent_id is required for action=continue", nil)
 		}
 		child, err := t.Children.Get(payload.SubagentID)
 		if err != nil {
-			return delegateToolFailure("", "", payload.TaskInstruction, nil, "", "unknown_subagent", err.Error(), nil)
+			return t.delegateToolFailure("", "", payload.TaskInstruction, nil, "", "unknown_subagent", err.Error(), nil)
 		}
 		resumed = &child
 		payload.RoleName = child.RoleName
@@ -358,38 +379,38 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 		payload.AllowedTools = child.AllowedTools
 		payload.GoalID = child.GoalID
 	} else if payload.Action != "start" {
-		return delegateToolFailure("", "", payload.TaskInstruction, nil, "", "invalid_action", fmt.Sprintf("unsupported action %q", payload.Action), nil)
+		return t.delegateToolFailure("", "", payload.TaskInstruction, nil, "", "invalid_action", fmt.Sprintf("unsupported action %q", payload.Action), nil)
 	}
 
 	if strings.TrimSpace(payload.RoleName) == "" {
-		return delegateToolFailure("", "", payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "missing_role_name", "role_name is required", nil)
+		return t.delegateToolFailure("", "", payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "missing_role_name", "role_name is required", nil)
 	}
 	if strings.TrimSpace(payload.TaskInstruction) == "" {
-		return delegateToolFailure("", payload.RoleName, "", payload.AllowedTools, payload.GoalID, "missing_task_instruction", "task_instruction is required", nil)
+		return t.delegateToolFailure("", payload.RoleName, "", payload.AllowedTools, payload.GoalID, "missing_task_instruction", "task_instruction is required", nil)
 	}
 	if len(payload.AllowedTools) == 0 {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, nil, payload.GoalID, "missing_allowed_tools", "allowed_tools is required", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, nil, payload.GoalID, "missing_allowed_tools", "allowed_tools is required", nil)
 	}
 	if payload.RoleName != strings.TrimSpace(payload.RoleName) || payload.GoalID != strings.TrimSpace(payload.GoalID) {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "non_exact_identifier", "role_name and goal_id must use exact values", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "non_exact_identifier", "role_name and goal_id must use exact values", nil)
 	}
 	seenAllowedTools := make(map[string]struct{}, len(payload.AllowedTools))
 	for _, requested := range payload.AllowedTools {
 		if requested == "" || requested != strings.TrimSpace(requested) {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "non_exact_tool_name", "allowed_tools must contain non-empty exact names", nil)
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "non_exact_tool_name", "allowed_tools must contain non-empty exact names", nil)
 		}
 		if _, exists := seenAllowedTools[requested]; exists {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "duplicate_tool_name", "allowed_tools must not contain duplicates", map[string]interface{}{"tool_name": requested})
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "duplicate_tool_name", "allowed_tools must not contain duplicates", map[string]interface{}{"tool_name": requested})
 		}
 		seenAllowedTools[requested] = struct{}{}
 	}
 	if err := validatePolicyAppendix(payload.PolicyAppendix); err != nil {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "policy_appendix_invalid", err.Error(), nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "policy_appendix_invalid", err.Error(), nil)
 	}
 
 	subReg := t.buildDelegateRegistry(payload.AllowedTools)
 	if subReg == nil {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_registry_unavailable", "delegate registry factory returned no registry", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_registry_unavailable", "delegate registry factory returned no registry", nil)
 	}
 	resolved := make(map[string]struct{})
 	for _, tool := range subReg.ListTools() {
@@ -402,15 +423,15 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 		}
 	}
 	if len(unavailable) > 0 {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "tools_not_delegable", "one or more requested tools are unknown, unavailable, or not delegable", map[string]interface{}{"unavailable_tools": unavailable})
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "tools_not_delegable", "one or more requested tools are unknown, unavailable, or not delegable", map[string]interface{}{"unavailable_tools": unavailable})
 	}
 	if len(subReg.ListTools()) == 0 {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "no_allowed_tools_resolved", "no allowed tools resolved for delegate", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "no_allowed_tools_resolved", "no allowed tools resolved for delegate", nil)
 	}
 
 	parentCtx := t.ParentContext
 	if parentCtx == nil {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "execution_context_missing", "delegate execution context is not initialized", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "execution_context_missing", "delegate execution context is not initialized", nil)
 	}
 	ctx := parentCtx
 	const delegateMaxDuration = 5 * time.Minute
@@ -420,11 +441,11 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 
 	emit := t.EmitFunc
 	if emit == nil {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "event_emitter_missing", "delegate event emitter is not initialized", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "event_emitter_missing", "delegate event emitter is not initialized", nil)
 	}
 	persistence := DelegateRunPersistenceFromContext(ctx)
 	if persistence == nil {
-		return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_persistence_missing", "delegate child-run persistence is not initialized", nil)
+		return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_persistence_missing", "delegate child-run persistence is not initialized", nil)
 	}
 	childRunID := ""
 	childEmit := func(ev RuntimeEvent) {
@@ -435,10 +456,10 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 	}
 	if payload.GoalID != "" {
 		if t.Subgoals == nil {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "goal_store_missing", "goal_id was provided but the goal store is unavailable", nil)
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "goal_store_missing", "goal_id was provided but the goal store is unavailable", nil)
 		}
 		if !t.Subgoals.HasGoal(payload.GoalID) {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "goal_not_found", "goal_id does not identify an existing goal", nil)
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "goal_not_found", "goal_id does not identify an existing goal", nil)
 		}
 	}
 	if persistence != nil {
@@ -451,10 +472,10 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 			AllowedTools: payload.AllowedTools,
 		})
 		if err != nil {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_start_failed", fmt.Sprintf("failed to start child run: %v", err), nil)
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_start_failed", fmt.Sprintf("failed to start child run: %v", err), nil)
 		}
 		if childRunID == "" || childRunID != strings.TrimSpace(childRunID) {
-			return delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_identity_invalid", "delegate persistence returned an invalid child run ID", nil)
+			return t.delegateToolFailure("", payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_identity_invalid", "delegate persistence returned an invalid child run ID", nil)
 		}
 	}
 	childCtx := ctx
@@ -517,7 +538,9 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 	const maxWorkerIterations = 25
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
+	lastChildPromptTokens := 0
 	omittedHistoryMessages := 0
+	childFailureStreaks := make(map[string]int)
 	for i := 0; i < maxWorkerIterations; i++ {
 		if childCtx.Err() != nil {
 			var cleanupErrors []error
@@ -537,30 +560,32 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 			for _, cleanupErr := range cleanupErrors {
 				failureErrs = append(failureErrs, cleanupErr.Error())
 			}
-			return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_cancelled", fmt.Sprintf("delegated task was cancelled: %v", childCtx.Err()), delegateStatusFacts(domain.RunStatusCancelled, failureErrs))
+			return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_cancelled", fmt.Sprintf("delegated task was cancelled: %v", childCtx.Err()), delegateStatusFacts(domain.RunStatusCancelled, failureErrs))
 		}
 
-		resp, err := llmClient.ChatWithTools(childCtx, bundle, toolSpecs)
+		// Pressure check runs before the request is issued so the child never
+		// sends an over-budget prompt first and trims only after failing.
+		estimated := EstimatePromptTokens(bundle, toolSpecs)
+		pressure := estimated
+		if lastChildPromptTokens > pressure {
+			pressure = lastChildPromptTokens
+		}
+		nextOmitted := compactWorkerBundle(bundle, pressure, omittedHistoryMessages)
+		if nextOmitted > omittedHistoryMessages {
+			lastChildPromptTokens = 0
+		}
+		omittedHistoryMessages = nextOmitted
+
+		resp, err := llmClient.ChatWithToolsObserved(childCtx, bundle, toolSpecs, func(obs LLMRequestObservation) {
+			emitLLMObservation(childEmit, obs)
+		})
 		if err == nil {
-			// 累计 token 消耗，并按结构窗口压缩历史。
+			// 累计 token 消耗，并保留上一次 provider 报告的真实 prompt 规模作下界。
 			totalPromptTokens += resp.Usage.PromptTokens
 			totalCompletionTokens += resp.Usage.CompletionTokens
-
-			if bundle.Task != "" {
-				bundle.History = append(bundle.History, ConversationItem{
-					Role:    LLMRoleUser,
-					Content: bundle.Task,
-				})
-				bundle.Task = ""
+			if resp.Usage.PromptTokens > 0 {
+				lastChildPromptTokens = resp.Usage.PromptTokens
 			}
-			// 子任务仅记录被省略的消息数量，不生成运行时语义摘要。
-			// Provider usage is authoritative; when a gateway omits it the
-			// estimate still detects context pressure.
-			promptTokens := resp.Usage.PromptTokens
-			if promptTokens <= 0 {
-				promptTokens = EstimatePromptTokens(bundle, nil)
-			}
-			omittedHistoryMessages = compactWorkerBundle(bundle, promptTokens, omittedHistoryMessages)
 		}
 		if err != nil {
 			var stateErrors []string
@@ -568,7 +593,7 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 				msg := err.Error()
 				stateErrors = append(stateErrors, persistDelegateFailure(persistence, childCtx, childRunID, domain.RunStatusFailed, &msg, totalPromptTokens, totalCompletionTokens)...)
 			}
-			return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_execution_failed", fmt.Sprintf("delegated agent failed: %v", err), delegateStatusFacts(domain.RunStatusFailed, stateErrors))
+			return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_execution_failed", fmt.Sprintf("delegated agent failed: %v", err), delegateStatusFacts(domain.RunStatusFailed, stateErrors))
 		}
 		if len(resp.Choices) == 0 {
 			var stateErrors []string
@@ -576,7 +601,7 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 				msg := "delegated agent returned no response"
 				stateErrors = append(stateErrors, persistDelegateFailure(persistence, childCtx, childRunID, domain.RunStatusFailed, &msg, totalPromptTokens, totalCompletionTokens)...)
 			}
-			return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_no_response", "delegated agent returned no response", delegateStatusFacts(domain.RunStatusFailed, stateErrors))
+			return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_no_response", "delegated agent returned no response", delegateStatusFacts(domain.RunStatusFailed, stateErrors))
 		}
 
 		choice := resp.Choices[0]
@@ -598,7 +623,7 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 			if persistence != nil && childRunID != "" {
 				stateErrors := persistDelegateCompletion(persistence, childCtx, childRunID, result, totalPromptTokens, totalCompletionTokens)
 				if len(stateErrors) > 0 {
-					return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_persistence_failed", "delegated agent finished but its terminal state was not durably persisted", map[string]interface{}{
+					return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "child_run_persistence_failed", "delegated agent finished but its terminal state was not durably persisted", map[string]interface{}{
 						"child_result":            result,
 						"child_run_status_target": string(domain.RunStatusCompleted),
 						"persistence_errors":      stateErrors,
@@ -610,7 +635,7 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 			if child != nil {
 				subagentID = child.ID
 			}
-			return delegateToolSuccess(childRunID, subagentID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, result, trace, evidence)
+			return t.delegateToolSuccess(childRunID, subagentID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, result, trace, evidence)
 		}
 
 		if len(choice.Message.ToolCalls) == 0 {
@@ -634,11 +659,63 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 			}
 			childEmit(callEv)
 
+			if code, count, blocked := checkFailureStreakBlock(childFailureStreaks, toolCall.Function.Name); blocked {
+				blockMsg := fmt.Sprintf("tool %s has failed %d times with error_code=%s in this run; repeating the same call cannot succeed", toolCall.Function.Name, count, code)
+				blockedJSON, marshalErr := delegateStructuredToolFailure(toolCall.Function.Name, "repeated_failure_blocked", blockMsg)
+				if marshalErr != nil {
+					return "", fmt.Errorf("failed to encode delegated repeated failure block: %w", marshalErr)
+				}
+				evidence.ToolFailures = append(evidence.ToolFailures, map[string]string{"tool": toolCall.Function.Name, "detail": clipText(blockMsg, 300)})
+				trace = append(trace, delegateTraceItem{
+					Kind:    "tool_error",
+					Summary: fmt.Sprintf("%s blocked: %s", toolCall.Function.Name, clipText(blockMsg, 160)),
+				})
+				childEmit(RuntimeEvent{Type: EventToolResult, RunID: childRunID, Data: ToolResultData{
+					ID:      toolCall.ID,
+					Name:    toolCall.Function.Name,
+					Result:  blockedJSON,
+					Success: false,
+				}})
+				bundle.History = append(bundle.History, ConversationItem{
+					Role:         LLMRoleTool,
+					Content:      historyToolResultContent(toolCall.Function.Name, blockedJSON),
+					ToolCallID:   toolCall.ID,
+					ToolCallName: toolCall.Function.Name,
+				})
+				continue
+			}
+			if argErr := validateToolCallArguments(json.RawMessage(toolCall.Function.Arguments)); argErr != nil {
+				argMsg := argErr.Error()
+				invalidJSON, marshalErr := delegateStructuredToolFailure(toolCall.Function.Name, "invalid_tool_arguments", argMsg)
+				if marshalErr != nil {
+					return "", fmt.Errorf("failed to encode delegated invalid arguments failure: %w", marshalErr)
+				}
+				evidence.ToolFailures = append(evidence.ToolFailures, map[string]string{"tool": toolCall.Function.Name, "detail": clipText(argMsg, 300)})
+				trace = append(trace, delegateTraceItem{
+					Kind:    "tool_error",
+					Summary: fmt.Sprintf("%s invalid_tool_arguments: %s", toolCall.Function.Name, clipText(argMsg, 160)),
+				})
+				childEmit(RuntimeEvent{Type: EventToolResult, RunID: childRunID, Data: ToolResultData{
+					ID:      toolCall.ID,
+					Name:    toolCall.Function.Name,
+					Result:  invalidJSON,
+					Success: false,
+				}})
+				bundle.History = append(bundle.History, ConversationItem{
+					Role:         LLMRoleTool,
+					Content:      historyToolResultContent(toolCall.Function.Name, invalidJSON),
+					ToolCallID:   toolCall.ID,
+					ToolCallName: toolCall.Function.Name,
+				})
+				continue
+			}
+
 			start := time.Now()
 			// 子任务复用同一份类型化瞬态错误重试边界。
 			result, execErr := retryableToolExec(childCtx, subReg, toolCall.Function.Name, json.RawMessage(toolCall.Function.Arguments))
 			duration := time.Since(start).Milliseconds()
 			result, success, contractErr := normalizeToolExecutionResult(toolCall.Function.Name, result, execErr)
+			recordFailureStreak(childFailureStreaks, toolCall.Function.Name, result, success)
 			if contractErr != nil {
 				execErr = contractErr
 			}
@@ -704,9 +781,9 @@ func (t *DelegateTaskTool) Execute(args json.RawMessage) (string, error) {
 	if persistence != nil && childRunID != "" {
 		msg := fmt.Sprintf("delegated agent %s max iterations reached", payload.RoleName)
 		stateErrors := persistDelegateFailure(persistence, childCtx, childRunID, domain.RunStatusFailed, &msg, totalPromptTokens, totalCompletionTokens)
-		return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_max_iterations_reached", msg, delegateStatusFacts(domain.RunStatusFailed, stateErrors))
+		return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_max_iterations_reached", msg, delegateStatusFacts(domain.RunStatusFailed, stateErrors))
 	}
-	return delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_max_iterations_reached", fmt.Sprintf("delegated agent %s max iterations reached", payload.RoleName), map[string]interface{}{
+	return t.delegateToolFailure(childRunID, payload.RoleName, payload.TaskInstruction, payload.AllowedTools, payload.GoalID, "delegate_max_iterations_reached", fmt.Sprintf("delegated agent %s max iterations reached", payload.RoleName), map[string]interface{}{
 		"child_run_status_target": string(domain.RunStatusFailed),
 	})
 }
@@ -752,7 +829,7 @@ type delegateEvidence struct {
 	ToolFailures []map[string]string
 }
 
-func delegateToolSuccess(childRunID, subagentID, roleName, taskInstruction string, allowedTools []string, goalID, summary string, trace []delegateTraceItem, evidence delegateEvidence) (string, error) {
+func (t *DelegateTaskTool) delegateToolSuccess(childRunID, subagentID, roleName, taskInstruction string, allowedTools []string, goalID, summary string, trace []delegateTraceItem, evidence delegateEvidence) (string, error) {
 	payload := map[string]interface{}{
 		"ok":               true,
 		"tool":             "task_delegate",
@@ -776,6 +853,7 @@ func delegateToolSuccess(childRunID, subagentID, roleName, taskInstruction strin
 	if goalID != "" {
 		payload["goal_id"] = goalID
 	}
+	t.attachReportDeliveryFields(payload)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -827,7 +905,7 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
-func delegateToolFailure(childRunID, roleName, taskInstruction string, allowedTools []string, goalID, code, message string, extra map[string]interface{}) (string, error) {
+func (t *DelegateTaskTool) delegateToolFailure(childRunID, roleName, taskInstruction string, allowedTools []string, goalID, code, message string, extra map[string]interface{}) (string, error) {
 	payload := map[string]interface{}{
 		"ok":               false,
 		"tool":             "task_delegate",
@@ -850,11 +928,22 @@ func delegateToolFailure(childRunID, roleName, taskInstruction string, allowedTo
 	for key, value := range extra {
 		payload[key] = value
 	}
+	t.attachReportDeliveryFields(payload)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	return string(encoded), nil
+}
+
+func (t *DelegateTaskTool) attachReportDeliveryFields(payload map[string]interface{}) {
+	if payload == nil {
+		return
+	}
+	payload["affects_report_delivery"] = false
+	if t != nil && t.ReportState != nil {
+		payload["report_delivery_state"] = tools.DescribeReportDeliveryState(t.ReportState)
+	}
 }
 
 func (t *DelegateTaskTool) buildDelegateRegistry(allowed []string) *tools.Registry {
@@ -904,10 +993,14 @@ func validatePolicyAppendix(raw string) error {
 }
 
 func delegateChildToolFailure(toolName, message string) (string, error) {
+	return delegateStructuredToolFailure(toolName, "execution_error", message)
+}
+
+func delegateStructuredToolFailure(toolName, code, message string) (string, error) {
 	payload := map[string]interface{}{
 		"ok":         false,
 		"tool":       toolName,
-		"error_code": "execution_error",
+		"error_code": code,
 		"message":    message,
 	}
 	encoded, err := json.Marshal(payload)

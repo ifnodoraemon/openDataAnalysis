@@ -7,6 +7,7 @@
       </div>
       <div class="toolbar">
         <button
+          type="button"
           class="toolbar-btn"
           :class="{ active: mode === 'preview' }"
           @click="mode = 'preview'"
@@ -14,31 +15,62 @@
           预览
         </button>
         <button
+          type="button"
           class="toolbar-btn"
           :class="{ active: mode === 'source' }"
           @click="mode = 'source'"
         >
           源码
         </button>
+        <button
+          v-if="reportSnapshot"
+          type="button"
+          class="toolbar-btn"
+          :class="{ active: showCitationDrawer }"
+          @click="toggleCitationDrawer()"
+        >
+          🔍 数据溯源 ({{ citationBadgeLabel }})
+        </button>
         <div v-if="reportHTML" class="export-menu">
           <button
+            type="button"
             class="toolbar-btn"
             :disabled="isRunning"
             @click="quoteWholeReport"
           >
             编辑整篇
           </button>
-          <button class="toolbar-btn export" @click="toggleExportMenu">
-            ⬇ 导出报告
+          <button
+            type="button"
+            class="toolbar-btn export"
+            :disabled="isExporting"
+            @click="toggleExportMenu"
+          >
+            {{ isExporting ? "导出中..." : "⬇ 导出报告" }}
           </button>
           <div v-if="showExportMenu" class="export-dropdown">
-            <button class="export-option" @click="exportReport('pdf')">
+            <button
+              type="button"
+              class="export-option"
+              :disabled="isExporting"
+              @click="exportReport('pdf')"
+            >
               导出 PDF
             </button>
-            <button class="export-option" @click="exportReport('word')">
-              导出 Word
+            <button
+              type="button"
+              class="export-option"
+              :disabled="isExporting"
+              @click="exportReport('word')"
+            >
+              {{ isExporting ? "导出中..." : "导出 Word" }}
             </button>
-            <button class="export-option" @click="exportReport('html')">
+            <button
+              type="button"
+              class="export-option"
+              :disabled="isExporting"
+              @click="exportReport('html')"
+            >
               导出 HTML
             </button>
           </div>
@@ -52,6 +84,19 @@
             selectedByText ? "选中文本" : "当前章节"
           }}</span>
           <span class="edit-value">{{ selectedBlockLabel }}</span>
+          <button
+            v-if="reportSnapshot && selectedSnapshotBlock"
+            type="button"
+            class="citation-badge"
+            :class="{ ungrounded: selectedBlockSources.length === 0 }"
+            @click="openCitationDrawerForSelected"
+          >
+            {{
+              selectedBlockSources.length > 0
+                ? `引用 ${selectedBlockSources.length} 项证据`
+                : "未标注证据来源"
+            }}
+          </button>
         </div>
         <p class="selection-preview">{{ selectedBlockText }}</p>
         <div class="edit-actions">
@@ -89,27 +134,149 @@
         </div>
       </template>
     </div>
-    <div class="preview-area">
-      <div v-if="!reportHTML" class="empty-state">
-        <div class="empty-icon">📊</div>
-        <p>研究报告将在这里实时渲染</p>
+    <div class="preview-area" :class="{ 'has-drawer': showCitationDrawer && reportSnapshot }">
+      <div class="preview-main">
+        <div v-if="!reportHTML" class="empty-state">
+          <div class="empty-icon">📊</div>
+          <p>研究报告将在这里实时渲染</p>
+        </div>
+        <!--
+          sandbox with allow-same-origin is NOT a security boundary:
+          the DOM sanitizer (sanitizeReportHTML) is the primary defense.
+          allow-same-origin is required so the iframe can access its own
+          canvas elements for ECharts rendering and PDF/Word export.
+        -->
+        <iframe
+          v-else-if="mode === 'preview'"
+          ref="reportFrame"
+          :srcdoc="sanitizedReportHTML"
+          title="研究报告预览"
+          class="report-iframe"
+          sandbox="allow-scripts allow-same-origin"
+          @load="handleFrameLoad"
+        ></iframe>
+        <pre v-else class="source-code">{{ sanitizedReportHTML }}</pre>
       </div>
-      <!--
-        sandbox with allow-same-origin is NOT a security boundary:
-        the DOM sanitizer (sanitizeReportHTML) is the primary defense.
-        allow-same-origin is required so the iframe can access its own
-        canvas elements for ECharts rendering and PDF/Word export.
-      -->
-      <iframe
-        v-else-if="mode === 'preview'"
-        ref="reportFrame"
-        :srcdoc="sanitizedReportHTML"
-        title="研究报告预览"
-        class="report-iframe"
-        sandbox="allow-scripts allow-same-origin"
-        @load="handleFrameLoad"
-      ></iframe>
-      <pre v-else class="source-code">{{ sanitizedReportHTML }}</pre>
+      <aside
+        v-if="showCitationDrawer && reportSnapshot"
+        class="citation-drawer"
+        aria-label="数据溯源校验"
+      >
+        <div class="drawer-header">
+          <div>
+            <strong>数据溯源校验</strong>
+            <div class="drawer-subtitle">
+              已引用 {{ groundedBlockCount }}/{{ snapshotBlocks.length }} 个章节 ·
+              未标注图表 {{ ungroundedChartIds.length }} 个
+            </div>
+          </div>
+          <button
+            type="button"
+            class="toolbar-btn"
+            @click="showCitationDrawer = false"
+          >
+            关闭
+          </button>
+        </div>
+        <div class="drawer-filter" v-if="selectedSnapshotBlock">
+          <span class="drawer-filter-label">
+            {{ filterToSelectedBlock ? `仅看当前章节：${selectedSnapshotBlock.title || selectedSnapshotBlock.id}` : "当前显示全部章节与图表" }}
+          </span>
+          <button
+            type="button"
+            class="toolbar-btn"
+            @click="filterToSelectedBlock = !filterToSelectedBlock"
+          >
+            {{ filterToSelectedBlock ? "查看全部" : "仅看当前章节" }}
+          </button>
+        </div>
+        <div class="drawer-body">
+          <div
+            v-for="item in displayedCitationEntries"
+            :key="item.key"
+            class="citation-card"
+            :class="{ selected: item.id === selectedBlockId }"
+          >
+            <div class="citation-card-head">
+              <span class="citation-kind">{{ item.kindLabel }}</span>
+              <span class="citation-title">{{ item.title || item.id }}</span>
+              <span
+                class="citation-status"
+                :class="{ ok: item.resolvedSources.length > 0 }"
+              >
+                {{
+                  item.resolvedSources.length > 0
+                    ? `${item.resolvedSources.length} 条引用`
+                    : "未标注来源"
+                }}
+              </span>
+            </div>
+            <div v-if="item.resolvedSources.length === 0" class="citation-empty">
+              该内容未绑定可核验的数据结果或制品引用。
+            </div>
+            <div
+              v-for="(src, idx) in item.resolvedSources"
+              :key="idx"
+              class="evidence-item"
+            >
+              <div class="evidence-header">
+                <span class="evidence-kind">{{ src.kindLabel }}</span>
+                <code class="evidence-id">{{ src.id }}</code>
+                <span v-if="src.label" class="evidence-label">{{ src.label }}</span>
+              </div>
+              <template v-if="src.result">
+                <div class="evidence-meta">
+                  <span>{{ src.result.tool_name || "query" }}</span>
+                  <span v-if="src.result.dialect">方言: {{ src.result.dialect }}</span>
+                  <span>总行数: {{ src.result.row_count ?? src.previewRows.length }}</span>
+                </div>
+                <div v-if="src.result.columns?.length" class="evidence-cols">
+                  字段: {{ src.result.columns.join("、") }}
+                </div>
+                <div v-if="src.previewRows.length" class="evidence-table-wrap">
+                  <table class="evidence-table">
+                    <thead>
+                      <tr>
+                        <th v-for="col in src.previewColumns" :key="col">{{ col }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(row, rIdx) in src.previewRows" :key="rIdx">
+                        <td v-for="col in src.previewColumns" :key="col">
+                          {{ formatCellValue(row?.[col]) }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+              <template v-else-if="src.artifact">
+                <div class="evidence-meta">
+                  <span>{{ src.artifact.name || src.id }}</span>
+                  <span v-if="src.artifact.content_type">{{ src.artifact.content_type }}</span>
+                  <a
+                    :href="`/api/files/${encodeURIComponent(src.id)}/download`"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="evidence-link"
+                  >
+                    查看/下载制品
+                  </a>
+                </div>
+              </template>
+              <template v-else-if="src.chart">
+                <div class="evidence-meta">
+                  <span>{{ src.chart.title || src.chart.id }}</span>
+                  <span>关联图表引用 ({{ (src.chart.sources || []).length }} 项子证据)</span>
+                </div>
+              </template>
+              <div v-else class="citation-empty">
+                未在当前报告快照中找到对应详情（{{ src.id }}）。
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
     </div>
   </div>
 </template>
@@ -118,6 +285,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useAgentStore } from "../../stores/agent.js";
 import { sanitizeReportHTML } from "../../utils/sanitize.js";
+import { formatHttpErrorText } from "../../utils/httpError.js";
 
 const store = useAgentStore();
 const reportHTML = computed(() => store.reportHTML);
@@ -127,6 +295,7 @@ const sanitizedReportHTML = computed(() =>
 const selectedRun = computed(() => store.getRun(store.selectedRunId) || null);
 const activeRun = computed(() => store.getRun(store.activeRunId) || null);
 const selectedReport = computed(() => selectedRun.value?.report || null);
+const reportSnapshot = computed(() => store.reportSnapshot);
 const isRunning = computed(() => store.isRunning);
 const reportFrame = ref(null);
 // Manual view capture: ask the backend to show the model what the user is
@@ -134,6 +303,9 @@ const reportFrame = ref(null);
 const reportViewBusy = ref(false);
 const reportViewNotice = ref("");
 const showExportMenu = ref(false);
+const showCitationDrawer = ref(false);
+const filterToSelectedBlock = ref(false);
+const isExporting = ref(false);
 const selectedBlockId = ref("");
 const selectedFragmentIndex = ref("");
 const selectedBlockLabel = ref("");
@@ -141,6 +313,134 @@ const selectedBlockText = ref("");
 const selectedSelectionStart = ref(null);
 const selectedSelectionEnd = ref(null);
 const selectedByText = ref(false);
+const snapshotBlocks = computed(() =>
+  Array.isArray(reportSnapshot.value?.blocks)
+    ? reportSnapshot.value.blocks
+    : [],
+);
+const snapshotCharts = computed(() =>
+  Array.isArray(reportSnapshot.value?.charts)
+    ? reportSnapshot.value.charts
+    : [],
+);
+const snapshotResults = computed(() => reportSnapshot.value?.results || {});
+const snapshotArtifacts = computed(() => reportSnapshot.value?.artifacts || {});
+const groundedBlockCount = computed(
+  () =>
+    snapshotBlocks.value.filter(
+      (b) => Array.isArray(b.sources) && b.sources.length > 0,
+    ).length,
+);
+const ungroundedChartIds = computed(() =>
+  snapshotCharts.value
+    .filter((c) => !Array.isArray(c.sources) || c.sources.length === 0)
+    .map((c) => c.id),
+);
+const citationBadgeLabel = computed(
+  () => `${groundedBlockCount.value}/${snapshotBlocks.value.length}`,
+);
+const selectedSnapshotBlock = computed(
+  () =>
+    snapshotBlocks.value.find((b) => b.id === selectedBlockId.value) || null,
+);
+const selectedBlockSources = computed(() =>
+  Array.isArray(selectedSnapshotBlock.value?.sources)
+    ? selectedSnapshotBlock.value.sources
+    : [],
+);
+
+function resolveSourceRef(ref) {
+  if (!ref || typeof ref !== "object") {
+    return { kindLabel: "未知引用", id: "" };
+  }
+  if (ref.kind === "result") {
+    const result = snapshotResults.value?.[ref.result_id] || null;
+    const cols = Array.isArray(result?.columns) ? result.columns : [];
+    const rows = Array.isArray(result?.rows) ? result.rows.slice(0, 5) : [];
+    return {
+      kindLabel: "查询结果",
+      id: ref.result_id || "",
+      label: ref.label || "",
+      result,
+      previewColumns: cols.slice(0, 6),
+      previewRows: rows,
+    };
+  }
+  if (ref.kind === "artifact") {
+    return {
+      kindLabel: "分析制品",
+      id: ref.artifact_id || "",
+      label: ref.label || "",
+      artifact: snapshotArtifacts.value?.[ref.artifact_id] || null,
+    };
+  }
+  if (ref.kind === "chart") {
+    return {
+      kindLabel: "图表数据",
+      id: ref.chart_id || "",
+      label: ref.label || "",
+      chart: snapshotCharts.value.find((c) => c.id === ref.chart_id) || null,
+    };
+  }
+  return {
+    kindLabel: ref.kind || "引用",
+    id: ref.result_id || ref.artifact_id || ref.chart_id || "",
+    label: ref.label || "",
+  };
+}
+
+const displayedCitationEntries = computed(() => {
+  if (filterToSelectedBlock.value && selectedSnapshotBlock.value) {
+    const b = selectedSnapshotBlock.value;
+    const sources = Array.isArray(b.sources) ? b.sources : [];
+    return [
+      {
+        key: `block_${b.id}`,
+        id: b.id,
+        kindLabel: b.kind === "chart" ? "图表章节" : "文本章节",
+        title: b.title || b.id,
+        resolvedSources: sources.map(resolveSourceRef),
+      },
+    ];
+  }
+  const blockEntries = snapshotBlocks.value.map((b) => ({
+    key: `block_${b.id}`,
+    id: b.id,
+    kindLabel: b.kind === "chart" ? "图表章节" : "文本章节",
+    title: b.title || b.id,
+    resolvedSources: (Array.isArray(b.sources) ? b.sources : []).map(
+      resolveSourceRef,
+    ),
+  }));
+  const chartEntries = snapshotCharts.value.map((c) => ({
+    key: `chart_${c.id}`,
+    id: c.id,
+    kindLabel: "图表对象",
+    title: c.title || c.id,
+    resolvedSources: (Array.isArray(c.sources) ? c.sources : []).map(
+      resolveSourceRef,
+    ),
+  }));
+  return [...blockEntries, ...chartEntries];
+});
+
+function toggleCitationDrawer() {
+  showCitationDrawer.value = !showCitationDrawer.value;
+  if (!showCitationDrawer.value) {
+    filterToSelectedBlock.value = false;
+  }
+}
+
+function openCitationDrawerForSelected() {
+  filterToSelectedBlock.value = true;
+  showCitationDrawer.value = true;
+}
+
+function formatCellValue(value) {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
 const runMetaLabel = computed(() => {
   if (selectedReport.value?.title) {
     const suffix = selectedReport.value.author
@@ -221,7 +521,13 @@ async function requestModelView() {
   try {
     const response = await fetch(
       `/api/sessions/${encodeURIComponent(sessionID)}/report/view`,
-      { method: "POST" },
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          ...(store.token ? { Authorization: `Bearer ${store.token}` } : {}),
+        },
+      },
     );
     if (response.status === 409) {
       reportViewNotice.value = "后台未启用报告截图";
@@ -436,7 +742,7 @@ function computeSelectionOffsets(block, range) {
 
 async function exportReport(format) {
   showExportMenu.value = false;
-  if (!reportHTML.value) return;
+  if (!reportHTML.value || isExporting.value) return;
   try {
     if (format === "pdf") {
       await exportPDF();
@@ -446,18 +752,125 @@ async function exportReport(format) {
       await exportWord();
       return;
     }
-    exportHTML();
+    await exportHTML();
   } catch (error) {
     const message = error instanceof Error ? error.message : "报告导出失败";
     store.addMessage({ type: "error", content: message });
   }
 }
 
-function exportHTML() {
-  downloadBlob(
-    new Blob([sanitizedReportHTML.value], { type: "text/html;charset=utf-8" }),
-    `${buildFilename()}.html`,
+async function fetchStaticAssetText(url) {
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.text();
+}
+
+function resolveCSSRelativeURLs(cssText, baseHref) {
+  let base;
+  try {
+    base = new URL(baseHref, window.location.origin);
+  } catch {
+    return cssText;
+  }
+  return String(cssText || "").replace(
+    /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi,
+    (match, quote, rawUrl) => {
+      const trimmed = String(rawUrl || "").trim();
+      if (
+        !trimmed ||
+        trimmed.startsWith("data:") ||
+        trimmed.startsWith("blob:") ||
+        trimmed.startsWith("http://") ||
+        trimmed.startsWith("https://")
+      ) {
+        return match;
+      }
+      try {
+        const resolved = new URL(trimmed, base).href;
+        return `url(${quote}${resolved}${quote})`;
+      } catch {
+        return match;
+      }
+    },
   );
+}
+
+async function buildSelfContainedHTML(rawSanitizedHTML) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(String(rawSanitizedHTML || ""), "text/html");
+  let partialFailure = false;
+
+  const scripts = Array.from(doc.querySelectorAll("script[src]"));
+  await Promise.all(
+    scripts.map(async (node) => {
+      const src = node.getAttribute("src") || "";
+      if (!src) return;
+      try {
+        const resolvedUrl = new URL(src, window.location.origin).href;
+        const text = await fetchStaticAssetText(resolvedUrl);
+        node.removeAttribute("src");
+        node.textContent = text.replace(/<\/script/gi, "<\\/script");
+      } catch {
+        partialFailure = true;
+        try {
+          node.setAttribute("src", new URL(src, window.location.origin).href);
+        } catch {
+          // keep original src as fallback
+        }
+      }
+    }),
+  );
+
+  const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"][href]'));
+  await Promise.all(
+    links.map(async (node) => {
+      const href = node.getAttribute("href") || "";
+      if (!href) return;
+      try {
+        const resolvedUrl = new URL(href, window.location.origin).href;
+        const css = await fetchStaticAssetText(resolvedUrl);
+        const styleEl = doc.createElement("style");
+        styleEl.textContent = resolveCSSRelativeURLs(css, resolvedUrl).replace(
+          /<\/style/gi,
+          "<\\/style",
+        );
+        node.replaceWith(styleEl);
+      } catch {
+        partialFailure = true;
+        try {
+          node.setAttribute("href", new URL(href, window.location.origin).href);
+        } catch {
+          // keep original href as fallback
+        }
+      }
+    }),
+  );
+
+  return {
+    html: `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`,
+    partialFailure,
+  };
+}
+
+async function exportHTML() {
+  isExporting.value = true;
+  try {
+    const { html, partialFailure } = await buildSelfContainedHTML(
+      sanitizedReportHTML.value,
+    );
+    downloadBlob(
+      new Blob([html], { type: "text/html;charset=utf-8" }),
+      `${buildFilename()}.html`,
+    );
+    if (partialFailure) {
+      store.addMessage({
+        type: "assistant_status",
+        content: "已导出 HTML（部分静态资源未能内联，离线环境查看可能受限）。",
+      });
+    }
+  } finally {
+    isExporting.value = false;
+  }
 }
 
 async function exportWord() {
@@ -465,34 +878,53 @@ async function exportWord() {
   if (!targetRunId) {
     throw new Error("缺少已完成报告对应的任务 ID");
   }
-  const res = await fetch("/api/report-exports/docx", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(store.token ? { Authorization: `Bearer ${store.token}` } : {}),
-    },
-    body: JSON.stringify({ runId: targetRunId }),
-  });
-  if (!res.ok) {
-    throw new Error(await res.text());
+  isExporting.value = true;
+  try {
+    const res = await fetch("/api/report-exports/docx", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(store.token ? { Authorization: `Bearer ${store.token}` } : {}),
+      },
+      body: JSON.stringify({ runId: targetRunId }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(formatHttpErrorText(body, res.status, "导出 Word 失败"));
+    }
+    const blob = await res.blob();
+    downloadBlob(blob, `${buildFilename()}.docx`);
+  } finally {
+    isExporting.value = false;
   }
-  const blob = await res.blob();
-  downloadBlob(blob, `${buildFilename()}.docx`);
 }
 
 async function exportPDF() {
-  const snapshotHTML = await buildRenderedSnapshotHTML();
-  const url = URL.createObjectURL(
-    new Blob([snapshotHTML], { type: "text/html;charset=utf-8" }),
-  );
-  const printWindow = window.open(url, "_blank", "width=1200,height=900");
-  if (!printWindow) return;
-  await waitForPrintWindow(printWindow);
-  printWindow.focus();
-  printWindow.print();
-  window.setTimeout(() => {
-    URL.revokeObjectURL(url);
-  }, 60 * 1000);
+  isExporting.value = true;
+  try {
+    const snapshotHTML = await buildRenderedSnapshotHTML();
+    const url = URL.createObjectURL(
+      new Blob([snapshotHTML], { type: "text/html;charset=utf-8" }),
+    );
+    const printWindow = window.open(url, "_blank", "width=1200,height=900");
+    if (!printWindow) {
+      store.addMessage({
+        type: "error",
+        content: "浏览器拦截了弹出窗口，请允许弹出窗口后重试",
+      });
+      URL.revokeObjectURL(url);
+      return;
+    }
+    await waitForPrintWindow(printWindow);
+    printWindow.focus();
+    printWindow.print();
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 60 * 1000);
+  } finally {
+    isExporting.value = false;
+  }
 }
 
 function downloadBlob(blob, filename) {
@@ -536,8 +968,17 @@ async function buildRenderedSnapshotHTML() {
     return sanitizedReportHTML.value;
   }
 
-  await waitForFrameReady(frameDocument);
+  await waitForFrameReady(frameDocument, frameWindow);
   const clonedDocument = frameDocument.documentElement.cloneNode(true);
+  clonedDocument.querySelectorAll("link[href]").forEach((linkNode) => {
+    const href = linkNode.getAttribute("href") || "";
+    if (!href) return;
+    try {
+      linkNode.setAttribute("href", new URL(href, window.location.origin).href);
+    } catch {
+      // keep original href if invalid
+    }
+  });
   const sourceCanvases = Array.from(frameDocument.querySelectorAll("canvas"));
   clonedDocument.querySelectorAll("canvas").forEach((canvasNode, index) => {
     const sourceCanvas = sourceCanvases[index];
@@ -718,11 +1159,51 @@ function optimizeSnapshotForPDF(documentNode) {
   head.appendChild(exportStyle);
 }
 
-function waitForFrameReady(frameDocument) {
+function areFrameChartsReady(frameDocument, frameWindow) {
+  const chartBoxes = Array.from(
+    frameDocument.querySelectorAll(".chart-box[data-chart-id]"),
+  );
+  if (chartBoxes.length === 0) return true;
+  const hasChartRuntime = Boolean(
+    frameDocument.getElementById("oda-chart-runtime") ||
+      frameDocument.getElementById("oda-echarts-loader") ||
+      frameWindow?.echarts,
+  );
+  if (!hasChartRuntime) return true;
+  if (frameWindow?.__odaChartsDone === true) return true;
+  return chartBoxes.every(
+    (el) =>
+      Boolean(el.querySelector("canvas")) ||
+      el.dataset?.odaChartRendered === "1",
+  );
+}
+
+function isFrameMathReady(frameDocument, frameWindow) {
+  const hasMathRuntime = Boolean(frameDocument.getElementById("oda-math-runtime"));
+  if (!hasMathRuntime) return true;
+  return frameWindow?.__odaMathDone === true;
+}
+
+function waitForFrameReady(frameDocument, frameWindow) {
+  const startedAt = Date.now();
+  const maxWaitMs = 5500;
   return new Promise((resolve) => {
+    const finish = () => {
+      if (typeof frameWindow?.requestAnimationFrame === "function") {
+        frameWindow.requestAnimationFrame(() => scheduleTimer(resolve, 60));
+      } else {
+        scheduleTimer(resolve, 60);
+      }
+    };
     const checkReady = () => {
-      if (frameDocument.readyState === "complete") {
-        scheduleTimer(resolve, 120);
+      const timedOut = Date.now() - startedAt >= maxWaitMs;
+      if (
+        frameDocument.readyState === "complete" &&
+        (timedOut ||
+          (areFrameChartsReady(frameDocument, frameWindow) &&
+            isFrameMathReady(frameDocument, frameWindow)))
+      ) {
+        finish();
         return;
       }
       scheduleTimer(checkReady, 80);
@@ -842,6 +1323,208 @@ function waitForFrameReady(frameDocument) {
   overflow: hidden;
   position: relative;
   background: var(--bg-card);
+  display: flex;
+  min-height: 0;
+}
+
+.preview-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.citation-badge {
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--primary-blue, #2563eb);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.citation-badge.ungrounded {
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.1);
+  color: #b45309;
+}
+
+.citation-drawer {
+  width: 380px;
+  max-width: 48%;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.drawer-header {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.drawer-subtitle {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.drawer-filter {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-card);
+}
+
+.drawer-filter-label {
+  font-size: 0.75rem;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.citation-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-card);
+}
+
+.citation-card.selected {
+  border-color: var(--primary-blue, #2563eb);
+}
+
+.citation-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.citation-kind {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.citation-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-main);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.citation-status {
+  font-size: 0.72rem;
+  color: #b45309;
+}
+
+.citation-status.ok {
+  color: #15803d;
+}
+
+.citation-empty {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.evidence-item {
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+.evidence-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.evidence-kind {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--primary-blue, #2563eb);
+}
+
+.evidence-id {
+  font-size: 0.72rem;
+  background: var(--bg-app);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.evidence-label {
+  font-size: 0.74rem;
+  color: var(--text-sub);
+}
+
+.evidence-meta,
+.evidence-cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.evidence-link {
+  color: var(--primary-blue, #2563eb);
+  text-decoration: underline;
+}
+
+.evidence-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.evidence-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.72rem;
+}
+
+.evidence-table th,
+.evidence-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.evidence-table th {
+  background: var(--bg-app);
+  color: var(--text-sub);
 }
 
 .edit-strip {

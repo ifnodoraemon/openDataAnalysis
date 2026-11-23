@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SourceConfigRepository struct{ db *sql.DB }
+type SourceConfigRepository struct{ db DBTX }
 
-func NewSourceConfigRepository(db *sql.DB) *SourceConfigRepository {
+func NewSourceConfigRepository(db DBTX) *SourceConfigRepository {
 	return &SourceConfigRepository{db: db}
 }
 

@@ -23,7 +23,7 @@ func buildGoalStateFacts(subgoals *SubgoalManager, includeGoals bool) map[string
 		return payload
 	}
 
-	goals := subgoals.ListAll()
+	goals, blockers := subgoals.SnapshotForFacts()
 	payload["goal_count"] = len(goals)
 	if includeGoals {
 		payload["goals"] = goals
@@ -72,7 +72,6 @@ func buildGoalStateFacts(subgoals *SubgoalManager, includeGoals bool) map[string
 	payload["active_root_goal_ids"] = activeRootIDs
 	payload["active_root_goals"] = activeRootGoals
 
-	_, blockers := subgoals.CanFinalize()
 	if blockers == nil {
 		blockers = []string{}
 	}

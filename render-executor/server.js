@@ -20,9 +20,12 @@ const puppeteer = require("puppeteer");
 
 const PORT = Number(process.env.PORT || 8082);
 const PROXY_TOKEN = (process.env.PROXY_TOKEN || "").trim();
+const AUTH_COMPARE_KEY = crypto.randomBytes(32);
 const MAX_PAGES = Number(process.env.MAX_CONCURRENT_CAPTURES || 2);
 const DEFAULT_TIMEOUT_MS = Number(process.env.CAPTURE_TIMEOUT_MS || 8000);
 const MAX_HTML_BYTES = Number(process.env.MAX_HTML_BYTES || 8 * 1024 * 1024);
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 60000);
+const HEADERS_TIMEOUT_MS = Number(process.env.HEADERS_TIMEOUT_MS || 15000);
 // 960 keeps a 1200px-wide slice under the per-image pixel budget of vision
 // encoders, so the provider does not downscale it again.
 const MAX_SLICE_HEIGHT_REPORTED = 100000; // sanity bound for rect payloads
@@ -254,10 +257,12 @@ async function capture(body) {
 
   return withSlot(async () => {
     const browser = await getBrowser();
-    const page = await browser.newPage();
+    const context = await browser.createBrowserContext();
+    let page = null;
     const blocked = [];
     const pageErrors = [];
     try {
+      page = await context.newPage();
       await page.setViewport({ width, height: 1200, deviceScaleFactor: dpr });
       await page.setRequestInterception(true);
       page.on("request", (request) => {
@@ -302,7 +307,10 @@ async function capture(body) {
         capture_ms: captureMS,
       };
     } finally {
-      await page.close().catch(() => {});
+      if (page) {
+        await page.close().catch(() => {});
+      }
+      await context.close().catch(() => {});
     }
   });
 }
@@ -324,11 +332,13 @@ function sendJSON(res, status, payload) {
 
 function authorized(req) {
   if (!PROXY_TOKEN) return false;
-  const token = String(req.headers["x-proxy-token"] || "");
-  if (token.length !== PROXY_TOKEN.length) return false;
-  // Constant-time comparison: the length check above already short-circuits the
-  // obvious mismatch, and timingSafeEqual requires equal lengths.
-  return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(PROXY_TOKEN));
+  const rawHeader = req.headers["x-proxy-token"];
+  const token = typeof rawHeader === "string" ? rawHeader : "";
+  // Hash both inputs with a per-process HMAC key so timingSafeEqual always
+  // compares fixed 32-byte digests and never leaks token length via early return.
+  const actual = crypto.createHmac("sha256", AUTH_COMPARE_KEY).update(token).digest();
+  const expected = crypto.createHmac("sha256", AUTH_COMPARE_KEY).update(PROXY_TOKEN).digest();
+  return crypto.timingSafeEqual(actual, expected);
 }
 
 function readBody(req) {
@@ -415,8 +425,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.requestTimeout = 0;
-server.headersTimeout = 0;
+server.headersTimeout = HEADERS_TIMEOUT_MS;
+server.requestTimeout = REQUEST_TIMEOUT_MS;
 server.listen(PORT, () => {
   log("listening", { port: PORT, max_pages: MAX_PAGES, token_configured: Boolean(PROXY_TOKEN) });
 });

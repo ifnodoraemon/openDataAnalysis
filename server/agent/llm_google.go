@@ -78,7 +78,18 @@ type geminiCandidate struct {
 	FinishReason string        `json:"finishReason"`
 }
 
-func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSpecs []tools.ToolSpec) (*LLMResponse, error) {
+func appendGeminiContent(contents []geminiContent, item geminiContent) []geminiContent {
+	if len(item.Parts) == 0 {
+		return contents
+	}
+	if item.Role == "user" && len(contents) > 0 && contents[len(contents)-1].Role == "user" {
+		contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, item.Parts...)
+		return contents
+	}
+	return append(contents, item)
+}
+
+func buildGoogleRequest(model string, bundle *PromptBundle, toolSpecs []tools.ToolSpec) (geminiRequest, error) {
 	req := geminiRequest{
 		Contents: []geminiContent{},
 	}
@@ -96,17 +107,16 @@ func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSp
 
 	toolNames := make(map[string]string)
 	// Runtime context precedes history and uses the same transport wrapper as
-	// the OpenAI/Anthropic providers, so continuation turns cannot produce
-	// consecutive user-role contents.
+	// the OpenAI/Anthropic providers, merging adjacent user-role entries.
 	for _, c := range bundle.RuntimeContext {
-		req.Contents = append(req.Contents, geminiContent{
+		req.Contents = appendGeminiContent(req.Contents, geminiContent{
 			Role:  "user",
 			Parts: geminiParts(fmt.Sprintf("[runtime_context role=%s name=%s]\n%s", runtimeContextTransportRole(c), c.Name, c.Content), c.Parts),
 		})
 	}
 	for _, h := range bundle.History {
 		if h.Role == LLMRoleUser {
-			req.Contents = append(req.Contents, geminiContent{
+			req.Contents = appendGeminiContent(req.Contents, geminiContent{
 				Role:  "user",
 				Parts: geminiParts(h.Content, h.Parts),
 			})
@@ -132,32 +142,37 @@ func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSp
 					}, ThoughtSignature: tc.Function.ThoughtSignature})
 				}
 			}
-			req.Contents = append(req.Contents, geminiContent{
-				Role:  "model",
-				Parts: parts,
-			})
+			if len(parts) > 0 {
+				req.Contents = appendGeminiContent(req.Contents, geminiContent{
+					Role:  "model",
+					Parts: parts,
+				})
+			}
 		} else if h.Role == LLMRoleTool {
 			var response map[string]interface{}
-			if err := jsoncontract.Decode([]byte(h.Content), &response); err != nil {
-				return nil, fmt.Errorf("Google request tool result %s is not a JSON object: %w", h.ToolCallID, err)
+			if err := jsoncontract.Decode([]byte(h.Content), &response); err != nil || response == nil {
+				response = map[string]interface{}{"result": h.Content}
 			}
 			toolName := h.ToolCallName
 			if strings.TrimSpace(toolName) != toolName {
-				return nil, fmt.Errorf("Google request tool result %s has a padded tool name", h.ToolCallID)
+				return geminiRequest{}, fmt.Errorf("Google request tool result %s has a padded tool name", h.ToolCallID)
 			}
 			if toolName == "" {
 				toolName = toolNames[h.ToolCallID]
 			}
 			if toolName == "" {
-				return nil, fmt.Errorf("Google request cannot match tool result %s to a tool name", h.ToolCallID)
+				return geminiRequest{}, fmt.Errorf("Google request cannot match tool result %s to a tool name", h.ToolCallID)
 			}
-			req.Contents = append(req.Contents, geminiContent{Role: "user", Parts: []geminiPart{{FunctionResponse: &geminiFunctionResponse{Name: toolName, Response: response}}}})
+			req.Contents = appendGeminiContent(req.Contents, geminiContent{
+				Role:  "user",
+				Parts: []geminiPart{{FunctionResponse: &geminiFunctionResponse{Name: toolName, Response: response}}},
+			})
 		}
 	}
 	// The task travels last, matching the OpenAI and Anthropic assembly: the
 	// current instruction stays closest to the request.
 	if bundle.Task != "" {
-		req.Contents = append(req.Contents, geminiContent{Role: "user", Parts: []geminiPart{{Text: bundle.Task}}})
+		req.Contents = appendGeminiContent(req.Contents, geminiContent{Role: "user", Parts: []geminiPart{{Text: bundle.Task}}})
 	}
 
 	if len(toolSpecs) > 0 {
@@ -167,7 +182,7 @@ func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSp
 		for _, ts := range toolSpecs {
 			parameters, err := StripAdditionalProperties(ts.Function.Parameters)
 			if err != nil {
-				return nil, fmt.Errorf("Google tool %s schema: %w", ts.Function.Name, err)
+				return geminiRequest{}, fmt.Errorf("Google tool %s schema: %w", ts.Function.Name, err)
 			}
 			tool.FunctionDeclarations = append(tool.FunctionDeclarations, geminiFunctionDeclaration{
 				Name:        ts.Function.Name,
@@ -176,6 +191,15 @@ func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSp
 			})
 		}
 		req.Tools = []geminiTool{tool}
+	}
+
+	return req, nil
+}
+
+func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSpecs []tools.ToolSpec) (*LLMResponse, error) {
+	req, err := buildGoogleRequest(l.model, bundle, toolSpecs)
+	if err != nil {
+		return nil, err
 	}
 
 	reqBytes, err := json.Marshal(req)
@@ -204,9 +228,12 @@ func (l *LLMClient) chatGoogle(ctx context.Context, bundle *PromptBundle, toolSp
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read Google response: %w", err)
+	}
+	if len(respBytes) > maxLLMResponseBodyBytes {
+		return nil, fmt.Errorf("Google response body exceeds %d bytes limit", maxLLMResponseBodyBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &httpStatusError{Operation: "Google API error", StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}

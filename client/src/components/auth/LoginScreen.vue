@@ -41,6 +41,8 @@
             :autocomplete="isRegister ? 'new-password' : 'current-password'"
             :placeholder="isRegister ? '至少8位包含字母与数字' : '请输入密码'"
             required
+            :minlength="isRegister ? 8 : undefined"
+            :pattern="isRegister ? '(?=.*[a-zA-Z])(?=.*\\d).{8,}' : undefined"
           />
         </label>
 
@@ -49,7 +51,7 @@
           <input
             v-model.trim="workspaceName"
             type="text"
-            placeholder="默认: 个人分析工作区"
+            placeholder="留空则自动生成工作区"
           />
         </label>
 

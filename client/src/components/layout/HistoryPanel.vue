@@ -7,7 +7,7 @@
         <span class="count-pill">{{ sessions.length }}</span>
       </div>
 
-      <button class="btn-new-chat" @click="handleCreateSession">
+      <button type="button" class="btn-new-chat" @click="handleCreateSession">
         <span class="icon">+</span>
         <span>新建分析</span>
       </button>
@@ -53,11 +53,14 @@
           </div>
 
           <!-- Normal Item -->
-          <button
+          <div
             v-else
             class="session-item"
+            role="button"
+            tabindex="0"
             :class="{ active: session.id === currentSessionId }"
             @click="handleSessionClick(session.id)"
+            @keydown.enter="handleSessionClick(session.id)"
           >
             <span class="item-icon">💬</span>
             <span class="session-title" :title="session.title || session.id">
@@ -66,20 +69,71 @@
 
             <div class="hover-actions" @click.stop>
               <button
+                type="button"
                 class="action-btn"
+                aria-label="重命名会话"
                 @click.stop="startRename(session)"
                 title="重命名"
               >
                 ✏️
               </button>
               <button
+                type="button"
                 class="action-btn delete"
+                aria-label="删除会话"
                 @click.stop="confirmDelete(session.id)"
                 title="删除"
               >
                 🗑️
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="store.sessionsHasMore && !searchQuery.trim()" class="load-more-wrap">
+        <button
+          type="button"
+          class="load-more-btn"
+          :disabled="loadingMore"
+          @click="handleLoadMore"
+        >
+          {{ loadingMore ? "加载中..." : "加载更多会话" }}
+        </button>
+      </div>
+    </div>
+
+    <!-- In-component delete confirmation -->
+    <div
+      v-if="pendingDeleteId"
+      class="confirm-overlay"
+      @click.self="pendingDeleteId = ''"
+    >
+      <div
+        class="confirm-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-session-title"
+      >
+        <p id="delete-session-title" class="confirm-message">
+          确定要删除这条历史会话吗？关联记录将不可恢复。
+        </p>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="confirm-cancel-btn"
+            :disabled="deleting"
+            @click="pendingDeleteId = ''"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="confirm-delete-btn"
+            :disabled="deleting"
+            @click="executeDelete"
+          >
+            {{ deleting ? "删除中..." : "确定删除" }}
           </button>
         </div>
       </div>
@@ -118,6 +172,7 @@ const {
   openSession,
   renameSession,
   deleteSession,
+  loadSessions,
 } = useAgentTransport();
 const store = useAgentStore();
 
@@ -125,6 +180,9 @@ const searchQuery = ref("");
 const editingSessionId = ref("");
 const editingTitle = ref("");
 const editInput = ref(null);
+const loadingMore = ref(false);
+const pendingDeleteId = ref("");
+const deleting = ref(false);
 
 const workspaceOptions = computed(() => store.workspaces || []);
 const workspaceId = computed(() => store.workspace?.id || "");
@@ -207,14 +265,35 @@ async function saveRename(sessionId) {
   }
 }
 
-async function confirmDelete(sessionId) {
-  if (confirm("确定要删除这条历史会话吗？关联记录将不可恢复。")) {
-    try {
-      await deleteSession(sessionId);
-    } catch (err) {
-      store.addMessage({ type: "error", content: "删除会话失败" });
-      console.error("删除会话失败：", err);
-    }
+function confirmDelete(sessionId) {
+  pendingDeleteId.value = sessionId;
+}
+
+async function executeDelete() {
+  const sessionId = pendingDeleteId.value;
+  if (!sessionId || deleting.value) return;
+  deleting.value = true;
+  try {
+    await deleteSession(sessionId);
+    pendingDeleteId.value = "";
+  } catch (err) {
+    store.addMessage({ type: "error", content: "删除会话失败" });
+    console.error("删除会话失败：", err);
+  } finally {
+    deleting.value = false;
+  }
+}
+
+async function handleLoadMore() {
+  if (loadingMore.value || !store.sessionsHasMore) return;
+  loadingMore.value = true;
+  try {
+    await loadSessions({ append: true });
+  } catch (err) {
+    store.addMessage({ type: "error", content: "加载更多会话失败" });
+    console.error("加载更多会话失败：", err);
+  } finally {
+    loadingMore.value = false;
   }
 }
 </script>
@@ -392,6 +471,15 @@ async function confirmDelete(sessionId) {
   display: flex;
 }
 
+.session-item:focus-visible .hover-actions {
+  display: flex;
+}
+
+.session-item:focus-visible {
+  outline: 2px solid var(--primary-blue);
+  outline-offset: -2px;
+}
+
 .action-btn {
   background: transparent;
   border: none;
@@ -404,6 +492,13 @@ async function confirmDelete(sessionId) {
 }
 
 .action-btn:hover {
+  background: rgba(0, 0, 0, 0.08);
+  color: var(--text-main);
+}
+
+.action-btn:focus-visible {
+  outline: 2px solid var(--primary-blue);
+  outline-offset: 1px;
   background: rgba(0, 0, 0, 0.08);
   color: var(--text-main);
 }
@@ -456,5 +551,83 @@ async function confirmDelete(sessionId) {
   font-size: 0.78rem;
   outline: none;
   cursor: pointer;
+}
+
+.load-more-wrap {
+  padding: 8px 4px 4px;
+}
+
+.load-more-btn {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-sub);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.load-more-btn:hover:not(:disabled) {
+  background: var(--bg-card-hover);
+  color: var(--text-main);
+}
+
+.load-more-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 24, 39, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+}
+
+.confirm-box {
+  width: min(360px, 90vw);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.14);
+}
+
+.confirm-message {
+  font-size: 0.88rem;
+  color: var(--text-main);
+  line-height: 1.5;
+  margin-bottom: 16px;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.confirm-cancel-btn {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-sub);
+  cursor: pointer;
+  font-size: 0.82rem;
+}
+
+.confirm-delete-btn {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent-rose);
+  color: white;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 </style>

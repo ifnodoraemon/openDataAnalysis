@@ -116,6 +116,11 @@ func New(id, workspaceID, userID, cacheRoot string, fileService *service.FileSer
 			if ds.WorkspaceID != workspaceID {
 				return "", "", fmt.Errorf("data source %s does not belong to this workspace", sourceID)
 			}
+			// Uploads are session scoped; only the owning session (and legacy
+			// workspace-level rows with an empty SessionID) may read the bytes.
+			if ds.SessionID != "" && ds.SessionID != id {
+				return "", "", fmt.Errorf("data source %s is not visible to this session", sourceID)
+			}
 			if ds.SourceType != domain.SourceTypeFileUpload {
 				return "", "", fmt.Errorf("data source %s is not a file upload", sourceID)
 			}
@@ -136,7 +141,7 @@ func New(id, workspaceID, userID, cacheRoot string, fileService *service.FileSer
 			if err != nil {
 				return "{}", "[]", "[]", fmt.Errorf("encode profile confirmations: %w", err)
 			}
-			assets, err := sourceService.GetSemanticAssets(ctx, workspaceID, profile.SchemaSignature)
+			assets, err := sourceService.MatchSemanticAssetsForProfile(ctx, workspaceID, profile)
 			if err != nil {
 				return "{}", "[]", "[]", err
 			}
@@ -339,6 +344,33 @@ func (s *Session) StartRun(parent context.Context) (string, context.Context, err
 	return runID, ctx, nil
 }
 
+// RunningRunID reports the run currently executing, if any. A suspended or
+// waiting run is not "running": it has no live loop to accept a supplement.
+func (s *Session) RunningRunID() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ActiveRun == nil || s.ActiveRun.Status != "running" {
+		return "", false
+	}
+	return s.ActiveRun.RunID, true
+}
+
+// QueueUserMessageToActiveRun forwards a mid-run supplement to the engine. It
+// returns the run id that will consume it.
+func (s *Session) QueueUserMessageToActiveRun(text string) (string, error) {
+	runID, ok := s.RunningRunID()
+	if !ok {
+		return "", fmt.Errorf("no running task to supplement")
+	}
+	if s.Engine == nil {
+		return "", fmt.Errorf("agent engine is not initialized")
+	}
+	if err := s.Engine.QueueUserMessage(text); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
 func (s *Session) FinishRun(runID, status string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -513,6 +545,7 @@ func (s *Session) ConfigureEditState(edit *agent.ReportEditContext) {
 		s.EditState.Reset()
 		return
 	}
+	s.EditState.Lock()
 	s.EditState.ScopeKindValue = edit.ScopeKind
 	s.EditState.TargetRunID = edit.TargetRunID
 	s.EditState.TargetBlockID = edit.BlockID
@@ -522,6 +555,7 @@ func (s *Session) ConfigureEditState(edit *agent.ReportEditContext) {
 	s.EditState.SelectionStart = edit.SelectionStart
 	s.EditState.SelectionEnd = edit.SelectionEnd
 	s.EditState.SelectionRangeSet = edit.SelectionRangeSet
+	s.EditState.Unlock()
 	s.EditState.RefreshFromReportState(s.ReportState)
 }
 
@@ -535,6 +569,8 @@ func (s *Session) CurrentEditContext() *agent.ReportEditContext {
 	if s.EditState == nil || !s.EditState.Active() {
 		return nil
 	}
+	s.EditState.RLock()
+	defer s.EditState.RUnlock()
 	return &agent.ReportEditContext{
 		ScopeKind:         s.EditState.ScopeKindValue,
 		TargetRunID:       s.EditState.TargetRunID,
@@ -554,9 +590,11 @@ func (s *Session) CurrentEditStateData() *agent.EditStateUpdatedData {
 	if s.EditState == nil || !s.EditState.Active() {
 		return &agent.EditStateUpdatedData{Active: false}
 	}
+	s.EditState.RLock()
+	defer s.EditState.RUnlock()
 	return &agent.EditStateUpdatedData{
 		Active:    true,
-		ScopeKind: s.EditState.ScopeKind(),
+		ScopeKind: s.EditState.ScopeKindLocked(),
 		EditContext: &agent.ReportEditContext{
 			ScopeKind:         s.EditState.ScopeKindValue,
 			TargetRunID:       s.EditState.TargetRunID,
@@ -650,6 +688,7 @@ func (s *Session) LoadReportSnapshot(snapshot *domain.ReportSnapshot) error {
 	s.ReportState.Artifacts = artifacts
 	s.ReportState.Blocks = blocks
 	s.ReportState.Charts = charts
+	s.ReportState.MutationVersion++
 	s.ReportState.Unlock()
 	if s.EditState != nil {
 		s.EditState.RefreshFromReportState(s.ReportState)
@@ -689,6 +728,10 @@ func (s *Session) PrepareUserRun(ctx context.Context, userMsg agent.UserMessage,
 
 func (s *Session) Reset() error {
 	s.CancelRun("")
+	if s.Jobs != nil {
+		s.Jobs.CancelAll()
+	}
+	s.CloseReportView()
 	s.Engine.ResetMessages()
 	if s.Memory != nil {
 		s.Memory.Reset()
@@ -711,6 +754,19 @@ func (s *Session) Reset() error {
 	if s.EditState != nil {
 		s.EditState.Reset()
 	}
+	if s.reportView != nil {
+		if coordinator := newSessionReportViewCoordinator(); coordinator != nil {
+			s.reportView = coordinator
+			if s.Engine != nil {
+				s.Engine.SetReportViewProvider(coordinator.ForRequest)
+			}
+		} else {
+			s.reportView = nil
+			if s.Engine != nil {
+				s.Engine.SetReportViewProvider(nil)
+			}
+		}
+	}
 	s.LastSeenAt = time.Now()
 	s.mu.Unlock()
 
@@ -726,6 +782,10 @@ func (s *Session) Destroy() error {
 		return nil
 	}
 	s.CancelRun("")
+	if s.Jobs != nil {
+		s.Jobs.CancelAll()
+	}
+	s.CloseReportView()
 	if s.Ingester != nil {
 		return s.Ingester.Destroy()
 	}
@@ -770,7 +830,8 @@ func (s *Session) RuntimeVars() []agent.RuntimeContextBlock {
 	// Active edit scope is explicit UI/turn state. Broader report and goal facts
 	// stay pull-based through state_* inspection tools.
 	if s.EditState != nil && s.EditState.Active() {
-		content := fmt.Sprintf("ScopeKind: %s\n", s.EditState.ScopeKind())
+		s.EditState.RLock()
+		content := fmt.Sprintf("ScopeKind: %s\n", s.EditState.ScopeKindLocked())
 		if s.EditState.TargetBlockID != "" {
 			content += fmt.Sprintf("TargetBlockID: %s\n", s.EditState.TargetBlockID)
 		}
@@ -789,6 +850,7 @@ func (s *Session) RuntimeVars() []agent.RuntimeContextBlock {
 		if s.EditState.ScopeKindLocked() == "partial_selection" {
 			content += "MutationContract: only the target block content may change; content outside the selected range, block title, block kind, chart_id, and sources remain protected.\n"
 		}
+		s.EditState.RUnlock()
 		vars = append(vars, agent.RuntimeContextBlock{
 			Name:    "active_edit_scope",
 			Role:    "user",

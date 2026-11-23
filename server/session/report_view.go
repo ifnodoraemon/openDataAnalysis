@@ -29,6 +29,11 @@ type ReportViewCoordinator struct {
 	assetBaseURL string
 	timeout      time.Duration
 
+	// ctx is the lifecycle root context; cancelled by Close() to abort
+	// in-flight captures promptly.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu           sync.Mutex
 	view         *agent.ReportView
 	readyVersion int
@@ -43,8 +48,9 @@ type ReportViewCoordinator struct {
 	// deliveredVersion and deliveredHashes describe what the model has already
 	// been shown. The view never enters history, so "already shown" is the only
 	// way to avoid re-sending unchanged images on every single turn.
-	deliveredVersion int
-	deliveredHashes  map[string]string
+	deliveredVersion    int
+	deliveredHashes     map[string]string
+	deliveredLayoutHash string
 
 	pending *reportViewRequest
 	running bool
@@ -73,10 +79,13 @@ func NewReportViewCoordinator(builder ReportViewBuilder, assetBaseURL string, ti
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &ReportViewCoordinator{
 		builder:                    builder,
 		assetBaseURL:               assetBaseURL,
 		timeout:                    timeout,
+		ctx:                        ctx,
+		cancel:                     cancel,
 		lastRequestedReportVersion: -1,
 	}
 }
@@ -162,6 +171,7 @@ func (c *ReportViewCoordinator) ForRequest() *agent.ReportView {
 	view := c.dirtyOnlyLocked(c.view)
 	c.deliveredVersion = c.view.ReportVersion
 	c.deliveredHashes = hashesOfView(c.view)
+	c.deliveredLayoutHash = c.view.LayoutHash
 	// Distinguishing full from dirty is how an operator can tell whether the
 	// incremental path is actually working in production.
 	switch {
@@ -185,9 +195,13 @@ func hashesOfView(view *agent.ReportView) map[string]string {
 
 // dirtyOnlyLocked narrows a view to the blocks that changed since the last
 // delivery. Without a delivery baseline (first view, or a capture without block
-// hashes) the full view is the only correct answer.
+// hashes) or when document-level title/layout metadata changed, the full view is
+// the only correct answer.
 func (c *ReportViewCoordinator) dirtyOnlyLocked(view *agent.ReportView) *agent.ReportView {
 	if len(c.deliveredHashes) == 0 {
+		return view
+	}
+	if view.LayoutHash != "" && view.LayoutHash != c.deliveredLayoutHash {
 		return view
 	}
 	dirty := make([]agent.ReportViewSlice, 0, len(view.Slices))
@@ -213,6 +227,7 @@ func (c *ReportViewCoordinator) dirtyOnlyLocked(view *agent.ReportView) *agent.R
 		Slices:          dirty,
 		NotCaptured:     view.NotCaptured,
 		UnchangedBlocks: unchanged,
+		LayoutHash:      view.LayoutHash,
 	}
 }
 
@@ -222,6 +237,7 @@ func (c *ReportViewCoordinator) Close() {
 	if c == nil {
 		return
 	}
+	c.cancel()
 	c.mu.Lock()
 	c.closed = true
 	c.pending = nil
@@ -256,7 +272,7 @@ func (c *ReportViewCoordinator) drain() {
 // capture runs one build under its own timeout, so a stuck browser cannot keep
 // the session alive.
 func (c *ReportViewCoordinator) capture(request reportViewRequest) *agent.ReportView {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	view := c.builder.BuildView(ctx, render.BuildRequest{
 		HTML:         request.html,
@@ -348,6 +364,7 @@ func (c *ReportViewCoordinator) RequestManual(version int, html string, hashes m
 	}
 	c.deliveredVersion = 0
 	c.deliveredHashes = nil
+	c.deliveredLayoutHash = ""
 	current := c.view
 
 	// Capture only when the report moved on since the last capture; otherwise the
@@ -380,7 +397,9 @@ func (c *ReportViewCoordinator) CaptureNow(ctx context.Context, version int, cap
 	}
 	c.publishSequence++
 	publishVersion := c.publishSequence
+	c.wg.Add(1)
 	c.mu.Unlock()
+	defer c.wg.Done()
 	view := c.builder.BuildView(ctx, render.BuildRequest{
 		HTML:          html,
 		AssetBaseURL:  c.assetBaseURL,
@@ -406,5 +425,6 @@ func (c *ReportViewCoordinator) CaptureNow(ctx context.Context, version int, cap
 	// Force the next request to carry it in full.
 	c.deliveredVersion = 0
 	c.deliveredHashes = nil
+	c.deliveredLayoutHash = ""
 	return view
 }

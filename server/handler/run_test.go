@@ -29,6 +29,52 @@ func TestSummarizeRunMessagePrefersUISummary(t *testing.T) {
 	}
 }
 
+func TestSummarizeRunMessageFiltersInternalEventsAndFormatsLifecycle(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		msg  domain.RunMessage
+		want string
+	}{
+		{
+			name: "ignores report_update",
+			msg:  domain.RunMessage{Type: "report_update", Content: `{"html":"<!DOCTYPE html>"}`},
+			want: "",
+		},
+		{
+			name: "ignores report_final",
+			msg:  domain.RunMessage{Type: "report_final", Content: `{"html":"<!DOCTYPE html>"}`},
+			want: "",
+		},
+		{
+			name: "ignores llm telemetry",
+			msg:  domain.RunMessage{Type: "llm_request_started", Content: `{}`},
+			want: "",
+		},
+		{
+			name: "extracts run_cancelled json message",
+			msg:  domain.RunMessage{Type: "run_cancelled", Content: `{"message":"用户中止了任务"}`},
+			want: "用户中止了任务",
+		},
+		{
+			name: "extracts user_request_input question",
+			msg:  domain.RunMessage{Type: "user_request_input", Content: `{"question":"请选择统计口径"}`},
+			want: "请选择统计口径",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := summarizeRunMessage(tc.msg); got != tc.want {
+				t.Fatalf("summarizeRunMessage(%q) = %q, want %q", tc.msg.Type, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderReportHTMLFromSnapshotRegeneratesCurrentTemplate(t *testing.T) {
 	t.Parallel()
 

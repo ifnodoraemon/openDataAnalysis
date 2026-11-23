@@ -84,9 +84,21 @@ func CaptureReportViewHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	sessionID := chi.URLParam(r, "sessionID")
 	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(sessionID) != sessionID {
 		http.Error(w, "缺少会话 ID", http.StatusBadRequest)
+		return
+	}
+
+	storedSession, err := sessionRepo.GetByID(r.Context(), sessionID)
+	if writeRepoLookupError(w, err, "会话不存在") {
+		return
+	}
+	if storedSession.UserID != identity.UserID || storedSession.WorkspaceID != identity.WorkspaceID {
+		http.Error(w, "无权访问此会话", http.StatusForbidden)
 		return
 	}
 

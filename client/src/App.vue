@@ -17,116 +17,126 @@
 
   <!-- 3-Column Studio Workspace -->
   <div v-else class="app-workspace">
-    <!-- Col 1: Slim Feature Icon Rail (56px) -->
-    <IconRail
-      :isHistoryOpen="isHistoryOpen"
-      @toggle-history="isHistoryOpen = !isHistoryOpen"
-      @open-data-sources="showSourcesDrawer = true"
-      @open-semantic="showSemanticModal = true"
-      @open-reports="handleOpenReports"
-      @open-workspace-settings="showWorkspaceModal = true"
-    />
+    <TopNav />
 
-    <!-- Col 2: Collapsible History Conversations Pane (250px) -->
-    <HistoryPanel v-if="isHistoryOpen" />
-
-    <!-- Col 3: Main Dual-Pane Workspace (Chat + Interactive Studio) -->
-    <div class="main-content">
-      <!-- Center: AI Agent Chat & Reasoning Panel -->
-      <div class="chat-area" :style="{ width: leftWidth + '%' }">
-        <!-- Top Workspace Bar -->
-        <header class="top-workspace-bar">
-          <div class="bar-left">
-            <button
-              class="icon-toggle-btn"
-              @click="isHistoryOpen = !isHistoryOpen"
-              title="切换历史对话列"
-            >
-              <span>{{ isHistoryOpen ? "◀" : "▶" }}</span>
-            </button>
-            <div class="session-badge">
-              <span class="session-dot"></span>
-              <span class="session-title-text">{{ currentSessionTitle }}</span>
-            </div>
-          </div>
-
-          <div class="bar-center">
-            <span class="model-pill">
-              <span class="sparkle">✨</span>
-              <span>自主分析工作空间</span>
-            </span>
-          </div>
-
-          <div class="bar-right">
-            <button
-              class="quick-tool-btn"
-              @click="showSourcesDrawer = true"
-              title="关联数据源"
-            >
-              <span>📁 数据源</span>
-              <span
-                class="tool-count"
-                v-if="dataSourceStore.sessionSources?.length"
-              >
-                {{ dataSourceStore.sessionSources.length }}
-              </span>
-            </button>
-
-            <button
-              class="quick-tool-btn"
-              @click="showSemanticModal = true"
-              title="数据事实与用户补丁"
-            >
-              <span>🧠 数据事实</span>
-            </button>
-
-            <button
-              class="quick-tool-btn"
-              @click="showWorkspaceModal = true"
-              title="工作区"
-            >
-              <span>⚙️</span>
-            </button>
-          </div>
-        </header>
-
-        <!-- Center Agent Messages Panel -->
-        <AgentPanel class="panel-left" />
-
-        <!-- Input Bar Container -->
-        <InputBar class="input-bar-container" />
-      </div>
-
-      <!-- Resizable Splitter -->
-      <div
-        class="splitter"
-        role="separator"
-        aria-orientation="vertical"
-        :aria-valuenow="Math.round(leftWidth)"
-        aria-valuemin="25"
-        aria-valuemax="75"
-        tabindex="0"
-        @mousedown="startDrag"
-        @keydown="handleSplitterKey"
-        :class="{ dragging: isDragging }"
-      >
-        <div class="splitter-line"></div>
-      </div>
-
-      <!-- Right Panel: Data & Report Studio Canvas -->
-      <ReportPreview
-        class="panel-right"
-        :style="{ width: 100 - leftWidth + '%' }"
+    <div class="workspace-body">
+      <!-- Col 1: Slim Feature Icon Rail (56px) -->
+      <IconRail
+        :isHistoryOpen="isHistoryOpen"
+        :isReportsOpen="showReportArchiveModal"
+        @toggle-history="isHistoryOpen = !isHistoryOpen"
+        @open-data-sources="dataSourceStore.openModal()"
+        @open-semantic="showSemanticModal = true"
+        @open-reports="showReportArchiveModal = true"
+        @open-workspace-settings="showWorkspaceModal = true"
       />
+
+      <!-- Col 2: Collapsible History Conversations Pane (250px) -->
+      <HistoryPanel v-if="isHistoryOpen" />
+
+      <!-- Col 3: Main Dual-Pane Workspace (Chat + Interactive Studio) -->
+      <div class="main-content">
+        <!-- Center: AI Agent Chat & Reasoning Panel -->
+        <div class="chat-area" :style="{ width: leftWidth + '%' }">
+          <!-- Top Workspace Bar -->
+          <header class="top-workspace-bar">
+            <div class="bar-left">
+              <button
+                type="button"
+                class="icon-toggle-btn"
+                aria-label="切换历史对话列"
+                @click="isHistoryOpen = !isHistoryOpen"
+                title="切换历史对话列"
+              >
+                <span>{{ isHistoryOpen ? "◀" : "▶" }}</span>
+              </button>
+              <div class="session-badge">
+                <span class="session-dot"></span>
+                <span class="session-title-text">{{ currentSessionTitle }}</span>
+              </div>
+            </div>
+
+            <div class="bar-center">
+              <span class="model-pill">
+                <span class="sparkle">✨</span>
+                <span>自主分析工作空间</span>
+              </span>
+            </div>
+
+            <div class="bar-right">
+              <button
+                type="button"
+                class="quick-tool-btn"
+                @click="dataSourceStore.openModal()"
+                title="关联数据源"
+              >
+                <span>📁 数据源</span>
+                <span
+                  class="tool-count"
+                  v-if="dataSourceStore.sessionSources?.length"
+                >
+                  {{ dataSourceStore.sessionSources.length }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="quick-tool-btn"
+                @click="showSemanticModal = true"
+                title="数据事实与用户补丁"
+              >
+                <span>🧠 数据事实</span>
+              </button>
+
+              <button
+                type="button"
+                class="quick-tool-btn"
+                @click="showWorkspaceModal = true"
+                title="工作区"
+              >
+                <span>⚙️</span>
+              </button>
+            </div>
+          </header>
+
+          <!-- Center Agent Messages Panel -->
+          <AgentPanel class="panel-left" />
+
+          <!-- Input Bar Container -->
+          <InputBar class="input-bar-container" />
+        </div>
+
+        <!-- Resizable Splitter -->
+        <div
+          class="splitter"
+          role="separator"
+          aria-orientation="vertical"
+          :aria-valuenow="Math.round(leftWidth)"
+          aria-valuemin="25"
+          aria-valuemax="75"
+          tabindex="0"
+          @mousedown="startDrag"
+          @keydown="handleSplitterKey"
+          :class="{ dragging: isDragging }"
+        >
+          <div class="splitter-line"></div>
+        </div>
+
+        <!-- Right Panel: Data & Report Studio Canvas -->
+        <ReportPreview
+          class="panel-right"
+          :style="{ width: 100 - leftWidth + '%' }"
+        />
+      </div>
     </div>
 
     <!-- Modals & Drawers -->
     <DataSourceModal
-      :open="showSourcesDrawer"
+      :open="dataSourceStore.modalOpen"
       :sessionId="store.sessionId"
       :sessionSources="dataSourceStore.sessionSources"
       :workspaceDataSources="dataSourceStore.workspaceDataSources"
-      @close="showSourcesDrawer = false"
+      @close="dataSourceStore.closeModal()"
     />
 
     <WorkspaceSettingsModal
@@ -137,6 +147,12 @@
     <SemanticProfilesModal
       :open="showSemanticModal"
       @close="showSemanticModal = false"
+    />
+
+    <ReportArchiveModal
+      :open="showReportArchiveModal"
+      @close="showReportArchiveModal = false"
+      @opened="handleOpenReports"
     />
   </div>
 </template>
@@ -155,6 +171,8 @@ import LoginScreen from "./components/auth/LoginScreen.vue";
 import DataSourceModal from "./components/datasource/DataSourceModal.vue";
 import WorkspaceSettingsModal from "./components/layout/WorkspaceSettingsModal.vue";
 import SemanticProfilesModal from "./components/layout/SemanticProfilesModal.vue";
+import ReportArchiveModal from "./components/report/ReportArchiveModal.vue";
+import TopNav from "./components/layout/TopNav.vue";
 
 const { initializeApp } = useAgentTransport();
 const store = useAgentStore();
@@ -164,9 +182,9 @@ const leftWidth = ref(48);
 const isDragging = ref(false);
 const isHistoryOpen = ref(true);
 
-const showSourcesDrawer = ref(false);
 const showWorkspaceModal = ref(false);
 const showSemanticModal = ref(false);
+const showReportArchiveModal = ref(false);
 
 const isAuthenticated = computed(() => !!store.token && !!store.user);
 const isRestoring = computed(() => store.bootstrapState === "loading");
@@ -218,8 +236,10 @@ function startDrag(e) {
   const startWidth = leftWidth.value;
 
   function onMove(e) {
+    const container = document.querySelector(".main-content");
+    const containerWidth = container?.offsetWidth || 0;
+    if (containerWidth <= 0) return;
     const dx = e.clientX - startX;
-    const containerWidth = document.querySelector(".main-content").offsetWidth;
     const newWidth = startWidth + (dx / containerWidth) * 100;
     leftWidth.value = Math.max(25, Math.min(75, newWidth));
   }
@@ -312,7 +332,15 @@ function handleSplitterKey(e) {
   height: 100vh;
   width: 100vw;
   display: flex;
+  flex-direction: column;
   background: var(--bg-app);
+  overflow: hidden;
+}
+
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
   overflow: hidden;
 }
 

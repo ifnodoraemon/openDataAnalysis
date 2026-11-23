@@ -151,6 +151,10 @@ func (m *Manager) GetOrCreate(ctx context.Context, sessionID, workspaceID, userI
 				delete(m.sessions, id)
 			}
 			m.mu.Unlock()
+			// Release resources already initialized by New() to avoid leaking
+			// the report-view coordinator and the session DB file.
+			sess.CloseReportView()
+			sess.Destroy()
 			return nil, false, err
 		}
 	}
@@ -245,12 +249,16 @@ func (m *Manager) Delete(sessionID, workspaceID, userID string) error {
 		sess.mu.Lock()
 		sess.detached = true
 		sess.mu.Unlock()
-		sess.CloseReportView()
 		delete(m.sessions, sessionID)
 	}
 	m.mu.Unlock()
 
 	if ok {
+		// All potentially blocking operations happen outside the manager lock
+		// so a slow cancel / browser teardown cannot block other sessions.
+		sess.CancelRun("")
+		sess.WaitUntilIdle(sessionStopTimeout)
+		sess.CloseReportView()
 		return sess.Destroy()
 	}
 	return data.DestroySessionDB(m.cacheRoot, sessionID)

@@ -56,12 +56,10 @@ describe("data source store", () => {
       text: async () => "failed to get data sources\n",
     });
 
-    const result = await store.fetchSessionSources("sess_1");
+    await expect(store.fetchSessionSources("sess_1")).rejects.toThrow(
+      "failed to get data sources",
+    );
 
-    expect(result).toEqual({
-      ok: false,
-      error: "failed to get data sources",
-    });
     expect(store.lastError).toBe("failed to get data sources");
     expect(store.sessionSources).toEqual([]);
   });
@@ -213,6 +211,167 @@ describe("data source store", () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.credential).toBeUndefined();
     expect(body.config.password).toBeUndefined();
+    expect(body.config.ssl_mode).toBe("require");
+  });
+
+  it("tracks concurrent withLoading calls until all settle", async () => {
+    const store = useDataSourceStore();
+    let resolveFirst;
+    let resolveSecond;
+    global.fetch = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const p1 = store.fetchSessionSources("sess_1");
+    const p2 = store.fetchWorkspaceDataSources();
+    expect(store.loading).toBe(true);
+
+    resolveFirst({ ok: true, text: async () => JSON.stringify({ sources: [] }) });
+    await p1;
+    expect(store.loading).toBe(true);
+
+    resolveSecond({
+      ok: true,
+      text: async () => JSON.stringify({ data_sources: [] }),
+    });
+    await p2;
+    expect(store.loading).toBe(false);
+  });
+
+  it("resets all state and queues on $reset", () => {
+    const store = useDataSourceStore();
+    store.sessionSources = [{ source_id: "ds_1" }];
+    store.workspaceDataSources = [{ id: "ds_2" }];
+    store.semanticProfileSummaries = [{ profile_id: "sp_1" }];
+    store.semanticProfileDetails = { sp_1: { profile_id: "sp_1" } };
+    store.enqueuePendingWorksheet({ sourceId: "s1", sheets: ["Sheet1"] });
+    store.enqueuePendingAgent({ sourceId: "s2", filename: "a.xlsx" });
+    store.openModal();
+    store.lastError = "some error";
+
+    store.$reset();
+
+    expect(store.sessionSources).toEqual([]);
+    expect(store.workspaceDataSources).toEqual([]);
+    expect(store.semanticProfileSummaries).toEqual([]);
+    expect(store.semanticProfileDetails).toEqual({});
+    expect(store.pendingWorksheets).toEqual([]);
+    expect(store.pendingAgents).toEqual([]);
+    expect(store.modalOpen).toBe(false);
+    expect(store.lastError).toBe("");
+    expect(store.loading).toBe(false);
+  });
+
+  it("sanitizes HTML gateway error responses during file upload", async () => {
+    const store = useDataSourceStore();
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      text: async () => "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>",
+    });
+
+    const file = new File(["a,b\n1,2\n"], "test.csv", { type: "text/csv" });
+    await expect(store.uploadFile("sess_1", file)).rejects.toThrow(
+      "上传失败 (HTTP 502)",
+    );
+  });
+
+  it("loads and deletes workspace semantic assets while updating profile caches", async () => {
+    const store = useDataSourceStore();
+    store.semanticProfileDetails = {
+      sp_1: {
+        profile_id: "sp_1",
+        semantic_assets: [{ id: "sa_1", asset_key: "sc_1" }],
+        matched_semantic_assets: [
+          {
+            match_type: "column_overlap",
+            overlap_ratio: 0.75,
+            shared_columns: ["channel", "spend"],
+            asset: { id: "sa_1", asset_key: "sc_1", asset_value_json: '{"note":"ok"}' },
+          },
+        ],
+      },
+    };
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            assets: [{ id: "sa_1", asset_key: "sc_1", asset_value_json: '{"note":"ok"}' }],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 204,
+        text: async () => "",
+      });
+
+    const listRes = await store.fetchWorkspaceSemanticAssets();
+    expect(listRes.ok).toBe(true);
+    expect(store.workspaceSemanticAssets).toHaveLength(1);
+
+    const delRes = await store.deleteSemanticAsset("sa_1", "sess_1");
+    expect(delRes.ok).toBe(true);
+    expect(store.workspaceSemanticAssets).toEqual([]);
+    expect(store.semanticProfileDetails.sp_1.semantic_assets).toEqual([]);
+    expect(store.semanticProfileDetails.sp_1.matched_semantic_assets).toEqual([]);
+
+    store.workspaceSemanticAssets = [{ id: "sa_stale" }];
+    store.$reset();
+    expect(store.workspaceSemanticAssets).toEqual([]);
+  });
+
+  it("discovers upstream database objects without requiring allowlist", async () => {
+    const store = useDataSourceStore();
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          objects: [
+            { schema: "public", name: "orders", kind: "table" },
+            { schema: "public", name: "v_sales", kind: "view" },
+          ],
+        }),
+    });
+
+    const result = await store.discoverSourceObjects({
+      sourceId: "ds_1",
+      sourceType: "postgres_connection",
+      config: {
+        host: "db.example.com",
+        port: 5432,
+        database_name: "analytics",
+        username: "reader",
+        password: "",
+        security_mode_field: "ssl_mode",
+        security_mode: "require",
+        allowlist: [],
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.data.objects).toHaveLength(2);
+    const [url, init] = global.fetch.mock.calls[0];
+    expect(url).toBe("/api/data-sources/discover");
+    expect(init.method).toBe("POST");
+    const body = JSON.parse(init.body);
+    expect(body.source_id).toBe("ds_1");
+    expect(body.source_type).toBe("postgres_connection");
+    expect(body.credential).toBeUndefined();
     expect(body.config.ssl_mode).toBe("require");
   });
 });

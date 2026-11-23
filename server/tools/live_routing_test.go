@@ -84,10 +84,10 @@ func TestQueryDataToolLiveFailureIsStructured(t *testing.T) {
 	}
 }
 
-func TestListTablesToolRoutesLiveSource(t *testing.T) {
+func TestInspectSchemaToolRoutesLiveSource(t *testing.T) {
 	t.Parallel()
 
-	tool := &ListTablesTool{
+	tool := &InspectSchemaTool{
 		LiveTables: func(ctx context.Context, sourceID string) ([]LiveSourceTable, error) {
 			return []LiveSourceTable{{
 				Schema:           "public",
@@ -103,7 +103,7 @@ func TestListTablesToolRoutesLiveSource(t *testing.T) {
 		},
 	}
 	tool.SetExecutionContext(context.Background())
-	result, err := tool.Execute(json.RawMessage(`{"source_id":"ds_live"}`))
+	result, err := tool.Execute(json.RawMessage(`{"view":"tables","source_id":"ds_live"}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -129,16 +129,16 @@ func TestListTablesToolRoutesLiveSource(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolLiveRequiresSchemaName(t *testing.T) {
+func TestInspectSchemaToolLiveRequiresSchemaName(t *testing.T) {
 	t.Parallel()
 
-	tool := &DescribeDataTool{
+	tool := &InspectSchemaTool{
 		LiveDescribe: func(ctx context.Context, sourceID, schema, name string, sampleRows int) (*LiveTableDescription, error) {
 			t.Fatal("describe must not be invoked without schema_name")
 			return nil, nil
 		},
 	}
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"orders","sample_rows":0,"source_id":"ds_live"}`))
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"orders","sample_rows":0,"source_id":"ds_live"}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -154,10 +154,10 @@ func TestDescribeDataToolLiveRequiresSchemaName(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolLiveReturnsStructuralFacts(t *testing.T) {
+func TestInspectSchemaToolLiveReturnsStructuralFacts(t *testing.T) {
 	t.Parallel()
 
-	tool := &DescribeDataTool{
+	tool := &InspectSchemaTool{
 		LiveDescribe: func(ctx context.Context, sourceID, schema, name string, sampleRows int) (*LiveTableDescription, error) {
 			if sampleRows != 0 {
 				t.Fatalf("sample_rows not forwarded: %d", sampleRows)
@@ -180,7 +180,7 @@ func TestDescribeDataToolLiveReturnsStructuralFacts(t *testing.T) {
 		},
 	}
 	tool.SetExecutionContext(context.Background())
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"orders","sample_rows":0,"source_id":"ds_live","schema_name":"public"}`))
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"orders","sample_rows":0,"source_id":"ds_live","schema_name":"public"}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}

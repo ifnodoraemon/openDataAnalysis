@@ -65,6 +65,7 @@ func finalizeReportState(state *ReportState, subgoals SubgoalChecker, params rep
 	state.FinalTitle = params.ReportTitle
 	state.FinalAuthor = params.Author
 	state.NeedsFinalize = false
+	state.MutationVersion++
 
 	return reportFinalizeResult{
 		ReportTitle: params.ReportTitle,

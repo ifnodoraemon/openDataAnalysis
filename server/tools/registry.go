@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -43,6 +44,42 @@ type CapabilityTool interface {
 
 type AvailabilityTool interface {
 	CheckAvailability(context.Context) error
+}
+
+// RunCloneableTool is implemented by tools that carry per-run mutable fields
+// (such as execution context or event emitters) and must be shallow-copied
+// before binding to an independent run, background job, or subagent.
+type RunCloneableTool interface {
+	CloneForRun() Tool
+}
+
+// ExecutionContextTool is implemented by tools that receive per-run context via
+// SetExecutionContext.
+type ExecutionContextTool interface {
+	SetExecutionContext(context.Context)
+}
+
+// CloneToolForRun returns an isolated per-run shallow copy when a tool carries
+// mutable execution-context or emitter state, and returns stateless/test tools
+// unchanged.
+func CloneToolForRun(tool Tool) Tool {
+	if tool == nil {
+		return nil
+	}
+	if cloneable, ok := tool.(RunCloneableTool); ok {
+		return cloneable.CloneForRun()
+	}
+	if _, ok := tool.(ExecutionContextTool); ok {
+		v := reflect.ValueOf(tool)
+		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+			cp := reflect.New(v.Elem().Type())
+			cp.Elem().Set(v.Elem())
+			if cloned, ok := cp.Interface().(Tool); ok {
+				return cloned
+			}
+		}
+	}
+	return tool
 }
 
 type FunctionSpec struct {
@@ -197,15 +234,31 @@ func NewRegistry() *Registry {
 	}
 }
 
-// CloneFiltered 返回一个只包含指定名称工具的新 Registry
+// CloneFiltered 返回一个只包含指定名称工具的新 Registry，并按 run 隔离可变工具实例。
 func (r *Registry) CloneFiltered(allowed []string) *Registry {
 	filtered := NewRegistry()
+	if r == nil {
+		return filtered
+	}
 	for _, name := range allowed {
 		if tool, ok := r.tools[name]; ok {
-			filtered.Register(tool)
+			filtered.Register(CloneToolForRun(tool))
 		}
 	}
 	return filtered
+}
+
+// CloneForRun returns a copy of the registry with per-run mutable tools cloned
+// so concurrent runs, background jobs, and subagents never race on shared fields.
+func (r *Registry) CloneForRun() *Registry {
+	if r == nil {
+		return nil
+	}
+	cloned := NewRegistry()
+	for _, tool := range r.tools {
+		cloned.Register(CloneToolForRun(tool))
+	}
+	return cloned
 }
 
 func (r *Registry) RuntimeToolNames(delegableOnly bool) []string {
@@ -268,6 +321,8 @@ func (r *Registry) ListTools() []Tool {
 }
 
 // GetToolSpecs 返回 provider-neutral 的工具定义快照。
+// The returned slice is sorted by tool name so that identical registries
+// produce identical prompt prefixes (beneficial for LLM prefix caching).
 func (r *Registry) GetToolSpecs() []ToolSpec {
 	var specs []ToolSpec
 	for _, tool := range r.tools {
@@ -286,6 +341,9 @@ func (r *Registry) GetToolSpecs() []ToolSpec {
 			},
 		})
 	}
+	sort.Slice(specs, func(i, j int) bool {
+		return specs[i].Function.Name < specs[j].Function.Name
+	})
 	return specs
 }
 

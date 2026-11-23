@@ -62,7 +62,6 @@ func (m *Manager) CleanupExpiredSessions(ttlHours int) (int, error) {
 			// 不会把新 run 写进正在删除的资源。
 			sess.detached = true
 			sess.mu.Unlock()
-			sess.CloseReportView()
 			delete(m.sessions, id)
 		}
 		m.mu.Unlock()
@@ -71,13 +70,17 @@ func (m *Manager) CleanupExpiredSessions(ttlHours int) (int, error) {
 			continue
 		}
 
-		// 已摘除但尚未关闭的会话：在锁外取消其残留 run，并等待其退出，
-		// 避免删除期间继续写入。
+		// 已摘除但尚未关闭的会话：在锁外取消其残留 run 并关闭 ReportView，
+		// 避免阻塞全局管理器锁或删除期间继续写入。
 		if sess != nil {
 			sess.CancelRun("")
 			if !sess.WaitUntilIdle(sessionStopTimeout) {
 				log.Printf("cleanup: session %s still busy after cancel; proceeding with deletion", id)
 			}
+			if sess.Jobs != nil {
+				sess.Jobs.CancelAll()
+			}
+			sess.CloseReportView()
 		}
 
 		cleanErr := deleteSession(context.Background(), id)
@@ -100,8 +103,15 @@ func (m *Manager) CleanupExpiredSessions(ttlHours int) (int, error) {
 
 	// 第四步：清理 DB 独占的过期会话（内存中未加载的会话）
 	if m.sessionRepo != nil {
-		dbExpired, err := m.sessionRepo.ListExpired(context.Background(), cutoff, 100)
-		if err == nil {
+		for {
+			dbExpired, err := m.sessionRepo.ListExpired(context.Background(), cutoff, 100)
+			if err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("list expired persisted sessions: %w", err))
+				break
+			}
+			if len(dbExpired) == 0 {
+				break
+			}
 			for _, sess := range dbExpired {
 				m.mu.Lock()
 				_, inMem := m.sessions[sess.ID]
@@ -114,8 +124,9 @@ func (m *Manager) CleanupExpiredSessions(ttlHours int) (int, error) {
 					}
 				}
 			}
-		} else {
-			resultErr = errors.Join(resultErr, fmt.Errorf("list expired persisted sessions: %w", err))
+			if len(dbExpired) < 100 {
+				break
+			}
 		}
 	}
 

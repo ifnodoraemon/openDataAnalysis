@@ -26,16 +26,6 @@ func init() {
 		}
 	})
 	tools.RegisterGlobalTool(func(ctx tools.ToolContext) tools.Tool {
-		if ctx.Memory == nil {
-			return nil
-		}
-		memory, ok := ctx.Memory.(*WorkingMemory)
-		if !ok {
-			panic("tool context memory has an invalid type")
-		}
-		return &InspectMemoryTool{Memory: memory}
-	})
-	tools.RegisterGlobalTool(func(ctx tools.ToolContext) tools.Tool {
 		return &AskUserTool{}
 	})
 }
@@ -160,19 +150,13 @@ func (t *SaveMemoryTool) SetEventEmitter(emit func(RuntimeEvent)) {
 	t.EmitFunc = emit
 }
 
-func (t *InspectMemoryTool) Name() string {
-	return "state_memory_inspect"
-}
-func (t *InspectMemoryTool) Capability() tools.ToolCapability {
-	return tools.ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-
-func (t *InspectMemoryTool) Description() string {
-	return "Read typed working-memory entries and their provenance fields. It does not modify state."
-}
-
-func (t *InspectMemoryTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
+func (t *SaveMemoryTool) CloneForRun() tools.Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.EmitFunc = nil
+	return &clone
 }
 
 func (t *InspectMemoryTool) Execute(args json.RawMessage) (string, error) {
@@ -208,7 +192,7 @@ func (t *AskUserTool) Capability() tools.ToolCapability {
 }
 
 func (t *AskUserTool) Description() string {
-	return "Send an input request to the user and suspend the current run as waiting_user_input. Applies when the current run needs a user decision or clarification before continuing; a normal assistant text response that asks a question is final output and does not suspend the run. Supports optional selectable options, explicit selection_mode (single or multiple), and optional custom text. The model decides selection_mode; the runtime does not infer it from wording. Reads question, reason, scope, context_ref, input_hint, required, selection_mode, allow_custom, and options. Does not directly return the user answer; the subsequent user reply is written back as the tool call result."
+	return "Send an input request to the user and suspend the current run as waiting_user_input. Applies when the current run needs a user decision or clarification before continuing; a normal assistant text response that asks a question is final output and does not suspend the run. When required is false the user may skip; a skip is written back as {\"response_type\":\"skip\"} with skipped=true, and a required question rejects it. Does not directly return the user answer; the subsequent user reply is written back as the tool call result."
 }
 
 func (t *AskUserTool) Parameters() json.RawMessage {
@@ -226,7 +210,7 @@ func (t *AskUserTool) Parameters() json.RawMessage {
 			},
 			"scope": {
 				"type": "string",
-				"description": "Optional caller-defined correlation label. The runtime does not interpret this value."
+				"description": "Optional correlation label. The runtime does not interpret it."
 			},
 			"context_ref": {
 				"type": "string",
@@ -243,11 +227,11 @@ func (t *AskUserTool) Parameters() json.RawMessage {
 			"selection_mode": {
 				"type": "string",
 				"enum": ["single", "multiple"],
-				"description": "Whether options should be presented as a single-choice or multiple-choice control. Choose explicitly based on the user's decision surface."
+				"description": "Single-choice or multiple-choice control. Choose explicitly."
 			},
 			"allow_custom": {
 				"type": "boolean",
-				"description": "Whether the user may provide a custom text answer instead of, or in addition to, selecting options. Choose explicitly."
+				"description": "Whether the user may answer with custom text. Choose explicitly."
 			},
 			"options": {
 				"type": "array",
@@ -261,12 +245,12 @@ func (t *AskUserTool) Parameters() json.RawMessage {
 					},
 					"required": ["id", "label"]
 				},
-				"description": "Optional selectable options. If omitted, the UI presents a custom text answer only."
+				"description": "Optional selectable options; without them the UI asks for custom text."
 			},
 			"authorization": {
 				"type":"object",
 				"additionalProperties":false,
-				"description":"Optional exact action authorization request. The runtime replaces normal choices with fixed approve/reject controls and binds an approval receipt to action, resource_ref, and canonical payload_json.",
+				"description":"Optional exact action authorization. The runtime replaces the choices with fixed approve/reject controls and binds an approval receipt to action, resource_ref, and payload_json.",
 				"properties":{
 					"action":{"type":"string"},
 					"resource_ref":{"type":"string"},
@@ -316,7 +300,7 @@ func parseAskUserToolCallArguments(rawArgs string) (AskUserData, error) {
 		if args.Authorization.Action != strings.TrimSpace(args.Authorization.Action) || args.Authorization.ResourceRef != strings.TrimSpace(args.Authorization.ResourceRef) {
 			return AskUserData{}, fmt.Errorf("authorization action and resource_ref must not contain leading or trailing whitespace")
 		}
-		options = []AskUserOption{{ID: "approve", Label: "批准"}, {ID: "reject", Label: "拒绝"}}
+		options = []AskUserOption{{ID: "approve", Label: "Approve"}, {ID: "reject", Label: "Deny"}}
 		selectionMode = "single"
 		allowCustom = false
 		required := true

@@ -25,7 +25,7 @@ func scanSnapshot(row pgx.Row) (*domain.SourceSnapshot, error) {
 		&s.ID, &s.SessionID, &s.SourceID, &s.UpstreamKind, &s.UpstreamSchema, &s.UpstreamObject,
 		&s.AnalysisTableName, &s.RowCount, &s.ColumnCount, &status, &s.ErrorMessage,
 		&s.SchemaSignature, &s.ImportedAt, &s.RowsImported, &s.RowsSkipped, &s.ImportRowLimit,
-		&s.ImportTruncated, &s.ImportDurationMs, &s.ProfileDurationMs, &s.SnapshotSizeBytes, &profileMode, &s.Mode,
+		&s.ImportTruncated, &s.ImportDurationMs, &s.ProfileDurationMs, &s.SnapshotSizeBytes, &profileMode, &mode,
 	); err != nil {
 		return nil, err
 	}

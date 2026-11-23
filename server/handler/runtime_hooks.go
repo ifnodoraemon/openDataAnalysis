@@ -40,6 +40,7 @@ type runtimeEventScope struct {
 	runID             string
 	emitReportPreview func()
 	emitEditState     func(agent.EditStateUpdatedData)
+	emitError         func(string)
 	finalizeReport    func() error
 	setRunStatus      func(domain.RunStatus, *string)
 	setRunSummary     func(string)
@@ -105,6 +106,16 @@ func newRuntimeEventDispatcher(ctx context.Context, sess *session.Session, ident
 		},
 		emitEditState: func(data agent.EditStateUpdatedData) {
 			deliverToRun(runID, agent.RuntimeEvent{Type: agent.EventStateReportEditUpdated, Data: data})
+		},
+		emitError: func(message string) {
+			ev := agent.RuntimeEvent{
+				Type: agent.EventError,
+				Data: agent.ErrorData{Message: message},
+			}
+			if err := deliverToRun(runID, ev); err != nil {
+				log.Printf("failed to persist error event run_id=%s err=%v", runID, err)
+				sendSessionEvent(sess.ID, runID, ev, "")
+			}
 		},
 		finalizeReport: func() error {
 			if err := finalizeAndPersistReport(ctx, sess, identity, runID); err != nil {
@@ -217,9 +228,14 @@ func reportLifecycleHook(scope runtimeEventScope, ev agent.RuntimeEvent) {
 			if scope.session != nil {
 				scope.session.CancelRun(scope.runID)
 			}
-			if finishTerminalRun(scope, "failed") && scope.setRunStatus != nil {
-				msg := "报告交付失败，本次运行不会产出最终报告：" + err.Error()
-				scope.setRunStatus(domain.RunStatusFailed, &msg)
+			if finishTerminalRun(scope, "failed") {
+				if scope.setRunStatus != nil {
+					msg := "报告交付失败，本次运行不会产出最终报告：" + err.Error()
+					scope.setRunStatus(domain.RunStatusFailed, &msg)
+				}
+				if scope.emitError != nil {
+					scope.emitError("保存最终报告失败")
+				}
 			}
 		}
 	}

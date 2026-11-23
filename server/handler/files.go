@@ -18,6 +18,9 @@ func DownloadFileHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "需要登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	fileID := chi.URLParam(r, "fileID")
 	if strings.TrimSpace(fileID) == "" {
 		http.Error(w, "缺少文件 ID", http.StatusBadRequest)

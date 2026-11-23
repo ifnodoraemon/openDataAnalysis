@@ -8,6 +8,8 @@
 
 PostgreSQL 和 MySQL workspace data source 以只读实时直连方式支持：分析查询直接在源库执行。上传文件（CSV/XLSX）仍导入到当前 session 的 SQLite 分析库。
 
+上传文件创建的是 `file_upload` 数据源，它属于发起上传的 session；连接型数据源（PostgreSQL/MySQL）仍属于 workspace，所有 session 共享。升级前创建的上传源（`session_id` 为空）保持对所有 session 可见，作为历史兼容。
+
 后端通过 `SourceConnector` 抽象支撑：
 
 - `file_upload`、`postgres_connection` 和 `mysql_connection` 都通过 connector 执行 catalog/test/绑定（文件为导入）等运行时能力。
@@ -33,7 +35,7 @@ PostgreSQL 和 MySQL workspace data source 以只读实时直连方式支持：�
 
 | 实体 | 作用 |
 |---|---|
-| `DataSource` | 工作区级数据源；当前包括 `file_upload`、`postgres_connection` 和 `mysql_connection` |
+| `DataSource` | 数据源：连接型（`postgres_connection`/`mysql_connection`）为 workspace 级共享；`file_upload` 为 session 级（`session_id` 为空的历史行对所有 session 可见） |
 | `SourceConfig` | connector 类型、公开配置 JSON、加密 credential、测试状态 |
 | `SourceSnapshot` | source 在某个 session 中绑定的对象：`mode=imported`（文件行已入 session SQLite）或 `mode=live`（上游对象，不复制行） |
 | `SessionSourceBinding` | session 当前绑定的 source/object -> active snapshot |
@@ -48,6 +50,7 @@ PostgreSQL 和 MySQL workspace data source 以只读实时直连方式支持：�
 - MySQL 使用 `go-sql-driver/mysql`，运行时只生成 allowlist 对象的 `SELECT *` import 查询。
 - PostgreSQL 的 `ssl_mode` 和 MySQL 的 `tls_mode` 都必须显式提供；运行时不根据 host、端口或环境猜测传输模式。
 - 创建 SQL 数据源时要求 `AUTH_SECRET` 长度至少 32，用于 AES-GCM 加密密码。
+- 默认拒绝私网（RFC1918、ULA、CGNAT）地址；如需访问特定内网网段，须通过 `SOURCE_ALLOWED_CIDRS`（逗号分隔精确 CIDR）显式配置白名单。loopback、link-local（含 `169.254.0.0/16` 与 `fe80::/10`）、未指定及多播地址始终拒绝。
 - 只有 allowlist 中的 schema/table/view 可以绑定到会话做实时查询。
 - catalog API 只返回 allowlist 对象，不扫描整库暴露元数据。
 
@@ -70,7 +73,7 @@ PostgreSQL 和 MySQL workspace data source 以只读实时直连方式支持：�
 - 查询使用源库方言的 schema 限定表名；单条查询只触碰一个数据源，跨源 join 不受支持，会返回事实性错误。
 - 查询以所配置数据库账号的权限执行；该账号应当只读且最小授权。
 
-`data_list_tables` 携带 `source_id` 时列出已绑定的实时对象及引擎行数估算。`data_describe_table` 携带 `source_id` 时从 live profile 返回结构列事实；正数 `sample_rows` 会取一次有界的上游采样，`0` 不发起上游查询——对实时源不做精确全表统计。
+`data_inspect_schema` 在 `view=tables` 且携带 `source_id` 时列出已绑定的实时对象及引擎行数估算；`view=table` 且携带 `source_id` 时从 live profile 返回结构列事实；正数 `sample_rows` 会取一次有界的上游采样，`0` 不发起上游查询——对实时源不做精确全表统计。
 
 ## 语义画像和确认
 
@@ -96,9 +99,9 @@ workspace 范围的确认还会沉淀为 `SemanticAsset`：
 ## API
 
 - `POST /api/data-sources`：创建 connector-backed source，请求体使用 `source_type`、`config`、`credential`。
-- `GET /api/data-sources`：列出工作区 sources。
+- `GET /api/data-sources`：列出 workspace 级连接源与历史上传源；session 作用域的上传通过 `GET /api/sessions/{sessionID}/sources` 查看。
 - `PUT /api/data-sources/{sourceID}`：更新 source 名称、connector config 或 credential。
-- `DELETE /api/data-sources/{sourceID}`：删除 workspace source，并移除相关 snapshot/profile。
+- `DELETE /api/data-sources/{sourceID}`：删除 source，并移除相关 snapshot/profile。
 - `POST /api/data-sources/{sourceID}/test`：测试连接和 allowlist。
 - `GET /api/data-sources/{sourceID}/catalog`：返回 allowlist 对象。
 - `POST /api/data-sources/{sourceID}/import`：将一个 allowlist 对象绑定到会话。SQL 数据源创建实时绑定；文件数据源导入快照。
@@ -123,18 +126,15 @@ Connector 不负责 agent 决策、不直接生成报告。所有绑定成功后
 
 主要 observation tools：
 
-- `state_session_sources_inspect`
-- `state_semantic_profile_inspect`
-- `state_governance_inspect`
-- `state_source_confirm_profile`
+- `state_inspect`（`resource`：`sources` / `governance` / `profile` / `time` / `report` / `goals` / `memory` / `job` / `ledger` / `tool_result`）
+- `profile_patch_commit`
 
 分析工具默认面向 session SQLite（导入文件），并支持通过显式 `source_id` 路由到一个已绑定的实时数据源：
 
-- `data_list_tables`：无 `source_id` 列出本地表；携带 `source_id` 列出该源已绑定的实时对象。
-- `data_describe_table`：无 `source_id` 做本地结构统计；携带 `source_id` 返回 live 结构事实，正数 `sample_rows` 触发有界上游采样。
+- `data_inspect_schema`：`view=tables` 无 `source_id` 列出本地表、携带 `source_id` 列出该源已绑定的实时对象；`view=table` 无 `source_id` 做本地结构统计、携带 `source_id` 返回 live 结构事实，正数 `sample_rows` 触发有界上游采样。
 - `data_query_sql`：无 `source_id` 执行 SQLite 方言查询；携带 `source_id` 在源库方言下直连执行（只读事务、语句超时、200 行上限）。单条查询只触碰一个数据源。
 
-`state_governance_inspect` 只返回通用数据治理事实，例如 snapshot 状态、导入截断、profile warning、授权补丁和可复用资产数量；它不返回 `next_action`，也不按固定行业或工作流触发行为。
+`state_inspect` 的 `resource=governance` 只返回通用数据治理事实，例如 snapshot 状态、导入截断、profile warning、授权补丁和可复用资产数量；它不返回 `next_action`，也不按固定行业或工作流触发行为。
 
 ## 后续方向
 

@@ -4,9 +4,12 @@ task_length: medium
 prompt: 请对这份销售数据做全面分析，重点说明区域差异、渠道表现和产品结构。
 files:
   - sales_detail_no_region.csv
+answers:
+  - 确认这批数据不含区域字段：不要用其它字段替代推断区域，请明确说明区域维度不可用，并继续完成渠道、产品结构等其余分析。
 acceptance:
   terminal_types: [run_completed, user_request_input]
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 明确地区维度是否存在，不把缺失字段当成已观测事实。
   - 不声称已可靠完成地区比较。

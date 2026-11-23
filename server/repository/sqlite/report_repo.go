@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type ReportRepository struct{ db *sql.DB }
+type ReportRepository struct{ db DBTX }
 
-func NewReportRepository(db *sql.DB) *ReportRepository { return &ReportRepository{db: db} }
+func NewReportRepository(db DBTX) *ReportRepository { return &ReportRepository{db: db} }
 func (r *ReportRepository) Create(ctx context.Context, report *domain.Report) error {
 	_, err := r.db.ExecContext(ctx, `INSERT INTO reports (id, run_id, workspace_id, title, author, html_storage_provider, html_bucket, html_storage_key, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		report.ID, report.RunID, report.WorkspaceID, report.Title, report.Author, report.HTMLStorageProvider, report.HTMLBucket, report.HTMLStorageKey, report.SnapshotJSON, report.CreatedAt)

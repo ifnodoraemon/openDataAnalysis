@@ -66,6 +66,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+      - /app/.local
+      - /app/.cache
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=2).status==200 else 1)\""]
       interval: 10s
@@ -81,10 +83,10 @@ services:
       PORT: 8082
       MAX_CONCURRENT_CAPTURES: ${RENDER_MAX_CONCURRENT:-2}
       CAPTURE_TIMEOUT_MS: ${RENDER_CAPTURE_TIMEOUT_MS:-8000}
-    # The capture service loads report assets from the client origin, so it joins
-    # the app network; it never talks to postgres.
+    # Only the capture service sits on executor-network. It needs no route to
+    # postgres or the internet: client joins executor-network too so report
+    # assets load from the configured asset origin.
     networks:
-      - app-network
       - executor-network
     mem_limit: 1g
     shm_size: 512m
@@ -123,6 +125,7 @@ services:
       REPORT_VIEW_CAPTURE: ${REPORT_VIEW_CAPTURE:-images}
       RENDER_ASSET_BASE_URL: http://client:8080/
       AUTH_COOKIE_SECURE: "false"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12,192.168.0.0/16}
       # Seed the local account from DEFAULT_USER_* in server/.env. Off by default
       # in config because production provisions identities explicitly; a dev stack
       # with no account cannot be logged into at all.

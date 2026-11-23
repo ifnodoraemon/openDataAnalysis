@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
@@ -140,13 +141,8 @@ func (c *PostgresConnector) Catalog(ctx context.Context, sourceID string) ([]Sou
 
 func (c *PostgresConnector) Dialect() string { return "postgres" }
 
-func (c *PostgresConnector) QualifyObject(schema, name string) string {
-	qualifiedSchema, schemaErr := quotePGIdentifier(schema)
-	qualifiedName, nameErr := quotePGIdentifier(name)
-	if schemaErr != nil || nameErr != nil {
-		return schema + "." + name
-	}
-	return qualifiedSchema + "." + qualifiedName
+func (c *PostgresConnector) QualifyObject(schema, name string) (string, error) {
+	return qualifyUpstreamObject(schema, name, quotePGIdentifier)
 }
 
 func (c *PostgresConnector) FetchLiveObjectMetadata(ctx context.Context, sourceID, authSecret string, object SourceObjectRef) (*LiveObjectMetadata, error) {
@@ -207,6 +203,10 @@ func normalizePostgresConfigJSON(raw json.RawMessage, provided bool, existing *d
 }
 
 func validatePostgresConfig(cfg PostgresSourceConfig) error {
+	return validatePostgresConfigForMode(cfg, config.Cfg.IsProduction())
+}
+
+func validatePostgresConfigForMode(cfg PostgresSourceConfig, production bool) error {
 	for _, item := range []struct{ field, value string }{
 		{"host", cfg.Host}, {"database_name", cfg.DatabaseName}, {"username", cfg.Username}, {"ssl_mode", cfg.SSLMode},
 	} {
@@ -214,15 +214,21 @@ func validatePostgresConfig(cfg PostgresSourceConfig) error {
 			return err
 		}
 	}
+	if err := validateHostSafety(cfg.Host); err != nil {
+		return err
+	}
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return fmt.Errorf("port must be between 1 and 65535")
 	}
 	switch cfg.SSLMode {
 	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
-		return nil
 	default:
 		return fmt.Errorf("unsupported ssl_mode: %s", cfg.SSLMode)
 	}
+	if production && cfg.SSLMode != "verify-ca" && cfg.SSLMode != "verify-full" {
+		return fmt.Errorf("ssl_mode %q is not allowed in production deployment mode; use verify-ca or verify-full", cfg.SSLMode)
+	}
+	return nil
 }
 
 func ValidateAllowlist(entries []AllowlistEntry) ([]AllowlistEntry, error) {

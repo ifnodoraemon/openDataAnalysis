@@ -48,7 +48,7 @@ func (r *RunRepository) ListBySession(ctx context.Context, sessionID string, lim
 	if limit == 0 {
 		limit = 20
 	}
-	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = $1 AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC`
+	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = $1 AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC, id DESC`
 	var (
 		rows pgx.Rows
 		err  error
@@ -82,6 +82,44 @@ func (r *RunRepository) ListBySession(ctx context.Context, sessionID string, lim
 		return nil, fmt.Errorf("error iterating runs: %w", err)
 	}
 	return runs, nil
+}
+
+func (r *RunRepository) ListBySessionPaged(ctx context.Context, sessionID string, limit, offset int) ([]domain.AnalysisRun, bool, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := `SELECT id, session_id, workspace_id, user_id, parent_run_id, run_kind, delegate_role, goal_id, status, input_message, summary, error_message, report_file_id, started_at, finished_at, created_at, updated_at FROM analysis_runs WHERE session_id = $1 AND (parent_run_id IS NULL OR parent_run_id = '') ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`
+	rows, err := r.db.Query(ctx, query, sessionID, limit+1, offset)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to list runs by session: %w", err)
+	}
+	defer rows.Close()
+
+	runs := make([]domain.AnalysisRun, 0, limit)
+	for rows.Next() {
+		var run domain.AnalysisRun
+		var runKind, status string
+		if err := rows.Scan(&run.ID, &run.SessionID, &run.WorkspaceID, &run.UserID, &run.ParentRunID, &runKind, &run.DelegateRole, &run.GoalID, &status, &run.InputMessage, &run.Summary, &run.ErrorMessage, &run.ReportFileID, &run.StartedAt, &run.FinishedAt, &run.CreatedAt, &run.UpdatedAt); err != nil {
+			return nil, false, fmt.Errorf("failed to scan run: %w", err)
+		}
+		run.RunKind = domain.RunKind(runKind)
+		run.Status = domain.RunStatus(status)
+		runs = append(runs, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("error iterating runs: %w", err)
+	}
+	hasMore := len(runs) > limit
+	if hasMore {
+		runs = runs[:limit]
+	}
+	return runs, hasMore, nil
 }
 
 func (r *RunRepository) ListByParent(ctx context.Context, parentRunID string) ([]domain.AnalysisRun, error) {

@@ -13,7 +13,12 @@ func ListSessionsHandler(w http.ResponseWriter, r *http.Request) {
 	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
-	sessions, err := sessionRepo.ListByUserWorkspace(r.Context(), identity.UserID, identity.WorkspaceID, 20)
+	limit, offset, err := parsePaginationParams(r, "limit", "offset")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	sessions, hasMore, err := sessionRepo.ListByUserWorkspacePaged(r.Context(), identity.UserID, identity.WorkspaceID, limit, offset)
 	if err != nil {
 		writeHandlerError(w, http.StatusInternalServerError, "获取会话列表失败", err)
 		return
@@ -26,6 +31,9 @@ func ListSessionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"sessions": respSessions,
+		"has_more": hasMore,
+		"limit":    limit,
+		"offset":   offset,
 	})
 }
 
@@ -63,11 +71,16 @@ func GetSessionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	limit, offset, err := parsePaginationParams(r, "limit", "offset")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err := recoverStaleSessionRuns(r.Context(), session.ID); err != nil {
 		writeHandlerError(w, http.StatusInternalServerError, "恢复任务状态失败", err)
 		return
 	}
-	runs, err := runRepo.ListBySession(r.Context(), session.ID, 20)
+	runs, runsHasMore, err := runRepo.ListBySessionPaged(r.Context(), session.ID, limit, offset)
 	if err != nil {
 		writeHandlerError(w, http.StatusInternalServerError, "获取任务历史失败", err)
 		return
@@ -79,8 +92,9 @@ func GetSessionHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]interface{}{
-		"session": serializeSession(*session),
-		"runs":    serializedRuns,
+		"session":       serializeSession(*session),
+		"runs":          serializedRuns,
+		"runs_has_more": runsHasMore,
 	}
 	if err := attachRuntimeState(r.Context(), resp, identity.WorkspaceID, identity.UserID, session.ID); err != nil {
 		http.Error(w, "获取运行时状态失败", http.StatusInternalServerError)

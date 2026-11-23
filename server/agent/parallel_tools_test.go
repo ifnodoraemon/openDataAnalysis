@@ -154,6 +154,50 @@ func TestStartParallelRunStopsAtExclusiveBarrier(t *testing.T) {
 	if _, ok := futures["c3"]; ok {
 		t.Fatalf("a call after a barrier must not be dispatched before the loop reaches it")
 	}
+	_, _ = futures["c1"].wait()
+}
+
+func TestStartParallelRunOverlapsSafeCallsAndTracksOrder(t *testing.T) {
+	t.Parallel()
+
+	probe := &concurrencyProbeTool{name: "safe_probe", safe: true, delay: 40 * time.Millisecond}
+	barrier := &concurrencyProbeTool{name: "barrier_probe", safe: false}
+	registry := tools.NewRegistry()
+	registry.Register(probe)
+	registry.Register(barrier)
+
+	engine := &Engine{registry: registry, policy: "system", confirmationReceipts: map[string]*ConfirmationReceipt{}}
+	calls := []LLMToolCall{
+		{ID: "c1", Type: LLMToolTypeFunction, Function: LLMFunctionCall{Name: "safe_probe", Arguments: `{"id":"1"}`}},
+		{ID: "c2", Type: LLMToolTypeFunction, Function: LLMFunctionCall{Name: "safe_probe", Arguments: `{"id":"2"}`}},
+		{ID: "c3", Type: LLMToolTypeFunction, Function: LLMFunctionCall{Name: "barrier_probe", Arguments: `{"id":"b"}`}},
+	}
+	plan, err := engine.planToolCalls(context.Background(), calls)
+	if err != nil {
+		t.Fatalf("planToolCalls: %v", err)
+	}
+
+	futures := map[string]*toolFuture{}
+	budget := make(chan struct{}, 4)
+	startParallelRun(plan, 0, futures, budget, context.Background(), registry)
+	for _, id := range []string{"c1", "c2"} {
+		if _, err := runPlannedToolCall(context.Background(), registry, calls[0], map[string]*toolFuture{calls[0].ID: futures[id]}); err != nil {
+			t.Fatalf("run %s: %v", id, err)
+		}
+	}
+	if _, err := runPlannedToolCall(context.Background(), registry, calls[2], futures); err != nil {
+		t.Fatalf("run barrier: %v", err)
+	}
+
+	if peak := probe.peakConcurrency(); peak < 2 {
+		t.Fatalf("expected parallel-safe calls to overlap (peak >= 2), got %d", peak)
+	}
+	if got := probe.startOrder(); len(got) != 2 {
+		t.Fatalf("expected 2 safe calls started, got %v", got)
+	}
+	if got := barrier.startOrder(); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("expected barrier call to start once, got %v", got)
+	}
 }
 
 func TestRunPlannedToolCallFallsBackToInlineExecution(t *testing.T) {

@@ -28,11 +28,11 @@ docker compose up -d --build
 
 Open `http://localhost` (set `ODA_HTTP_PORT=8090` when port 80 is taken).
 
-The stack brings up six services: postgres, the S3-compatible object store
-(RustFS), a one-shot bucket init container, the Go server, the Vue client behind
-nginx, the Python executor, and the headless report-render executor. The server
-fails closed if its bucket is missing, which is why the init container is part of
-the stack rather than a manual step.
+The stack brings up seven services: postgres, the S3-compatible object store
+(RustFS), a one-shot bucket init container (`object-store-init`), the Go server,
+the Vue client behind nginx, the Python executor, and the headless report-render
+executor. The server fails closed if its bucket is missing, which is why the
+init container is part of the stack rather than a manual step.
 
 MinIO images were withdrawn from Docker Hub, so the object store is RustFS. It
 speaks the same S3 API; `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` are still the
@@ -66,7 +66,9 @@ Two compose profiles are provided:
 In both cases run execution is in-process, and analysis scratch data lives in
 per-session SQLite files.
 
-Production must be configured explicitly with `DEPLOYMENT_MODE=production`. In that mode the server fails closed while any local or single-process backend is still selected:
+> **Important:** In the current single-node binary, `DEPLOYMENT_MODE=production` acts strictly as a fail-closed configuration gate, not an available runtime mode. Because `RUN_BACKEND=inprocess` and `ANALYSIS_STORE=session_sqlite` are the only backends currently shipped, single-node deployments (including `docker-compose.yml` with PostgreSQL and RustFS) currently support `DEPLOYMENT_MODE=development` only.
+
+`DEPLOYMENT_MODE=production` fails closed whenever any local or single-process backend is selected:
 
 - `METADATA_STORE=sqlite`
 - `STORAGE_PROVIDER=local`
@@ -103,34 +105,64 @@ Development runtime data lives under `data/`:
 | Type | Current status |
 |---|---|
 | CSV | Streaming batch import; observed headers and cell text are preserved exactly |
-| Excel | Streaming batch import for a workbook with exactly one worksheet; observed headers and cell text are preserved exactly |
-| PostgreSQL / MySQL | Read-only live connection; queries run directly against the upstream database (read-only transaction, statement timeout, 200-row cap); no data is imported |
-| Live upstream query | Not supported; should be designed as a separate capability |
+| Excel | Streaming batch import for single-sheet `.xlsx` workbooks directly, and multi-sheet workbooks via explicit `worksheet` selection (omitting `worksheet` on a multi-sheet workbook returns `ingest_status: "worksheet_selection_required"` with visible `worksheets`; hidden sheets are excluded; observed headers and cell text are preserved exactly) |
+| PostgreSQL / MySQL | Read-only live connection; queries run directly against the upstream database (read-only transaction, statement timeout, 200-row cap); private network targets are rejected unless explicitly listed in `SOURCE_ALLOWED_CIDRS` (loopback, link-local including `169.254.0.0/16` and `fe80::/10`, unspecified, and multicast are always blocked) |
+| Live upstream query | Supported as bounded read-only SQL queries via `data_query_sql` against allowlisted objects (`200`-row cap); full-table streaming sync is not used |
 
 Every import is written to a snapshot-scoped analysis table. The current binding
 changes only after schema facts and profile state have been persisted; a failed
 replacement therefore leaves the previous snapshot readable. Persisted profiles
 observe the imported snapshot exactly. The model explicitly selects `sample_rows`
-when calling `data_describe_table`; the runtime does not choose sampling from a
+when calling `data_inspect_schema` with `view=table`; the runtime does not choose sampling from a
 dataset-size tier.
 
 ## Main API Surface
 
+Health, metrics, auth, and bootstrap:
+
+- `GET /api/health`
+- `GET /metrics` (exposed when `METRICS_EXPOSE=true`)
 - `POST /api/auth/login`
+- `POST /api/auth/register`
+- `POST /api/auth/logout`
 - `POST /api/auth/switch-workspace`
 - `GET /api/bootstrap`
+
+Sessions, runs, SSE, and reports:
+
+- `POST /api/sessions`
 - `GET /api/sessions`
+- `GET /api/sessions/{sessionID}`
+- `PUT /api/sessions/{sessionID}`
+- `DELETE /api/sessions/{sessionID}`
+- `POST /api/sessions/{sessionID}/chat`
 - `GET /api/runs`
+- `GET /api/runs/{runID}`
+- `POST /api/runs/{runID}/cancel`
+- `POST /api/runs/{runID}/input`
+- `GET /api/runs/{runID}/report`
+- `POST /api/sessions/{sessionID}/report/view`
+- `POST /api/report-exports/docx`
+- `GET /api/sse?session_id=...`
+
+Files, uploads, semantic profiles, and data sources:
+
 - `POST /api/upload?session_id=...`
+- `GET /api/files/{fileID}`
 - `GET /api/sessions/{sessionID}/sources`
+- `DELETE /api/sessions/{sessionID}/sources/{sourceID}`
+- `GET /api/semantic-profiles/{profileID}`
+- `POST /api/semantic-profiles/{profileID}/confirm`
+- `GET /api/data-source-types`
 - `POST /api/data-sources`
 - `GET /api/data-sources`
+- `PUT /api/data-sources/{sourceID}`
+- `DELETE /api/data-sources/{sourceID}`
 - `POST /api/data-sources/{sourceID}/test`
 - `GET /api/data-sources/{sourceID}/catalog`
 - `POST /api/data-sources/{sourceID}/import`
-- `GET /api/sse?session_id=...`
 
-Agent observation tools also include `state_governance_inspect` for general data governance facts in the current session. It does not trigger a fixed workflow.
+Agent observation tools are unified behind `state_inspect`: its `resource=governance` view returns general data governance facts in the current session. It does not trigger a fixed workflow.
 
 Connector-backed SQL source creation uses public `config` plus encrypted `credential`:
 
@@ -150,7 +182,7 @@ Connector-backed SQL source creation uses public `config` plus encrypted `creden
 }
 ```
 
-All APIs except `/api/auth/login` and `/api/health` require a token by default.
+All APIs except `/api/auth/login`, `/api/auth/register`, `/api/auth/logout`, `/api/health` (and `/metrics` when `METRICS_AUTH_TOKEN` is unset outside production) require authentication.
 
 ## Development Checks
 

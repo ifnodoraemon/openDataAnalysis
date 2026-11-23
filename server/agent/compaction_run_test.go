@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ifnodoraemon/openDataAnalysis/config"
@@ -239,5 +243,88 @@ func TestRunOmitsUsageWhenTheProviderReportsNone(t *testing.T) {
 	}
 	if prompt, completion := engine.runTokens(); prompt != 0 || completion != 0 {
 		t.Fatalf("expected no accumulated usage, got %d/%d", prompt, completion)
+	}
+}
+
+func TestContextWindowExceededErrorDetectionAndTokenReset(t *testing.T) {
+	if !isContextWindowExceededError(&httpStatusError{StatusCode: 400, Body: `{"error":{"code":"context_length_exceeded"}}`}) {
+		t.Fatal("expected context_length_exceeded to be detected")
+	}
+	if !isContextWindowExceededError(errors.New("prompt is too long: 210000 tokens > 200000 maximum")) {
+		t.Fatal("expected anthropic prompt-too-long error to be detected")
+	}
+	if !isContextWindowExceededError(&httpStatusError{StatusCode: 413, Body: "request entity too large"}) {
+		t.Fatal("expected HTTP 413 to be detected")
+	}
+	if isContextWindowExceededError(&httpStatusError{StatusCode: 400, Body: `{"error":{"message":"invalid model"}}`}) {
+		t.Fatal("unexpected detection on unrelated 400 error")
+	}
+
+	engine := &Engine{lastPromptTokens: 45000}
+	seedOversizedHistory(engine, recentContextWindow+3, 12)
+	engine.applyCompaction(2, 1, "digest")
+	if engine.lastPromptTokens != 0 {
+		t.Fatalf("expected applyCompaction to reset lastPromptTokens to 0, got %d", engine.lastPromptTokens)
+	}
+}
+
+func TestEngineRecoversOnceOnContextWindowExceeded(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		callNum := calls
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch callNum {
+		case 1:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}`))
+		case 2:
+			// Summarization request during recoverFromContextOverflow
+			_, _ = w.Write([]byte(responsesAPITextBody(t, "compressed earlier turns")))
+		default:
+			_, _ = w.Write([]byte(responsesAPITextBody(t, "recovered completion")))
+		}
+	}))
+	defer server.Close()
+	installTestLLMConfig(t, server)
+	config.Cfg.LLMContextWindowTokens = 200000
+
+	engine := &Engine{
+		llm:              NewLLMClient(),
+		registry:         tools.NewRegistry(),
+		policy:           "system",
+		lastPromptTokens: 1000,
+	}
+	seedOversizedHistory(engine, recentContextWindow+2, 16)
+
+	var compacted, errored bool
+	var completedContent string
+	engine.Run(context.Background(), "继续完成报告", nil, func(ev RuntimeEvent) {
+		switch ev.Type {
+		case EventHistoryCompacted:
+			compacted = true
+		case EventError:
+			errored = true
+		case EventRunCompleted:
+			if data, ok := ev.Data.(CompleteData); ok {
+				completedContent = data.Summary
+			}
+		}
+	})
+
+	if calls != 3 {
+		t.Fatalf("expected 3 LLM calls (overflow, summarize, retry), got %d", calls)
+	}
+	if !compacted {
+		t.Fatal("expected EventHistoryCompacted during overflow recovery")
+	}
+	if errored {
+		t.Fatal("expected single overflow to recover without EventError")
+	}
+	if completedContent != "recovered completion" {
+		t.Fatalf("expected recovered completion, got %q", completedContent)
 	}
 }

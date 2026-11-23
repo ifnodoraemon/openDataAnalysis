@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
+	"github.com/ifnodoraemon/openDataAnalysis/repository"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -88,4 +89,34 @@ func scanSemanticAsset(row pgx.CollectableRow) (domain.SemanticAsset, error) {
 	)
 	asset.AssetKind = domain.SemanticAssetKind(kind)
 	return asset, err
+}
+
+func (r *SemanticAssetRepository) GetByID(ctx context.Context, assetID string) (*domain.SemanticAsset, error) {
+	query := `
+		SELECT id, workspace_id, source_id, schema_signature, asset_kind, asset_key, asset_value_json,
+		       created_from_profile_id, created_from_confirmation_id, created_by, created_at, updated_at
+		FROM semantic_assets
+		WHERE id = $1`
+	row := r.db.QueryRow(ctx, query, assetID)
+	var asset domain.SemanticAsset
+	var kind string
+	if err := row.Scan(
+		&asset.ID, &asset.WorkspaceID, &asset.SourceID, &asset.SchemaSignature, &kind, &asset.AssetKey, &asset.AssetValueJSON,
+		&asset.CreatedFromProfileID, &asset.CreatedFromConfirmationID, &asset.CreatedBy, &asset.CreatedAt, &asset.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("failed to get semantic asset: %w", normalizeLookupError(err))
+	}
+	asset.AssetKind = domain.SemanticAssetKind(kind)
+	return &asset, nil
+}
+
+func (r *SemanticAssetRepository) Delete(ctx context.Context, workspaceID, assetID string) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM semantic_assets WHERE id = $1 AND workspace_id = $2`, assetID, workspaceID)
+	if err != nil {
+		return fmt.Errorf("failed to delete semantic asset: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return repository.ErrNotFound
+	}
+	return nil
 }

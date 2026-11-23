@@ -1,11 +1,12 @@
 import { defineStore } from "pinia";
-import { ref, shallowRef } from "vue";
+import { computed, ref, shallowRef } from "vue";
+import { useDataSourceStore } from "./datasource.js";
 
 const MAX_MESSAGES = 5000;
 
 export const useAgentStore = defineStore("agent", () => {
   const messages = shallowRef([]);
-  const reportHTML = ref("");
+  const reportHTMLByRun = ref({});
   const isRunning = ref(false);
   const token = ref(localStorage.getItem("oda_token") || "");
   const sessionId = ref("");
@@ -18,13 +19,37 @@ export const useAgentStore = defineStore("agent", () => {
   const workspace = ref(null);
   const workspaces = ref([]);
   const sessions = ref([]);
+  const sessionsHasMore = ref(false);
   const runs = shallowRef([]);
   const subgoals = ref([]);
   const memoryEntries = ref({});
   const reportQuote = ref(null);
   const reportEditState = ref(null);
+  const reportSnapshotByRun = ref({});
   // 交给智能体处理的数据源请求（source_id + 文件名），由 InputBar 消费后清空
   const agentHandoff = ref(null);
+
+  const reportHTML = computed(() => {
+    const targetId = selectedRunId.value || activeRunId.value || "";
+    if (
+      targetId &&
+      Object.prototype.hasOwnProperty.call(reportHTMLByRun.value, targetId)
+    ) {
+      return reportHTMLByRun.value[targetId] || "";
+    }
+    return reportHTMLByRun.value.__default__ || "";
+  });
+
+  const reportSnapshot = computed(() => {
+    const targetId = selectedRunId.value || activeRunId.value || "";
+    if (
+      targetId &&
+      Object.prototype.hasOwnProperty.call(reportSnapshotByRun.value, targetId)
+    ) {
+      return reportSnapshotByRun.value[targetId] || null;
+    }
+    return reportSnapshotByRun.value.__default__ || null;
+  });
 
   function findRunById(items, runId) {
     for (const item of items || []) {
@@ -139,8 +164,28 @@ export const useAgentStore = defineStore("agent", () => {
     messages.value = nextMessages;
   }
 
-  function updateReport(html) {
-    reportHTML.value = html;
+  function updateReport(html, runId = "", snapshot = undefined) {
+    const key = runId || selectedRunId.value || activeRunId.value || "__default__";
+    reportHTMLByRun.value = {
+      ...reportHTMLByRun.value,
+      [key]: html || "",
+    };
+    if (snapshot !== undefined) {
+      reportSnapshotByRun.value = {
+        ...reportSnapshotByRun.value,
+        [key]: snapshot && typeof snapshot === "object" ? snapshot : null,
+      };
+    }
+  }
+
+  function getReportHTML(runId = "") {
+    if (!runId) return reportHTML.value;
+    return reportHTMLByRun.value[runId] || "";
+  }
+
+  function getReportSnapshot(runId = "") {
+    if (!runId) return reportSnapshot.value;
+    return reportSnapshotByRun.value[runId] || null;
   }
 
   function setReportQuote(quote) {
@@ -224,8 +269,16 @@ export const useAgentStore = defineStore("agent", () => {
     workspaces.value = items || [];
   }
 
-  function setSessions(items) {
+  function setSessions(items, hasMore = false) {
     sessions.value = items || [];
+    sessionsHasMore.value = Boolean(hasMore);
+  }
+
+  function appendSessions(items, hasMore = false) {
+    const existingIds = new Set(sessions.value.map((s) => s.id));
+    const additions = (items || []).filter((s) => s?.id && !existingIds.has(s.id));
+    sessions.value = [...sessions.value, ...additions];
+    sessionsHasMore.value = Boolean(hasMore);
   }
 
   function upsertSession(session) {
@@ -248,7 +301,7 @@ export const useAgentStore = defineStore("agent", () => {
       runs.value = insertRunUnderParent(runs.value, run.parentRunId, run);
       return;
     }
-    runs.value.unshift(run);
+    runs.value = [run, ...runs.value];
   }
 
   function setRuns(items) {
@@ -329,7 +382,8 @@ export const useAgentStore = defineStore("agent", () => {
 
   function resetAnalysis() {
     messages.value = [];
-    reportHTML.value = "";
+    reportHTMLByRun.value = {};
+    reportSnapshotByRun.value = {};
     isRunning.value = false;
     activeRunId.value = "";
     selectedRunId.value = "";
@@ -339,6 +393,10 @@ export const useAgentStore = defineStore("agent", () => {
     memoryEntries.value = {};
     reportQuote.value = null;
     reportEditState.value = null;
+    agentHandoff.value = null;
+    try {
+      useDataSourceStore().$reset();
+    } catch { /* datasource store may not be initialized yet */ }
   }
 
   function logout() {
@@ -347,6 +405,8 @@ export const useAgentStore = defineStore("agent", () => {
     workspace.value = null;
     workspaces.value = [];
     sessions.value = [];
+    sessionsHasMore.value = false;
+    agentHandoff.value = null;
     resetAnalysis();
     connectionState.value = "disconnected";
     bootstrapState.value = "idle";
@@ -357,6 +417,9 @@ export const useAgentStore = defineStore("agent", () => {
   return {
     messages,
     reportHTML,
+    reportHTMLByRun,
+    reportSnapshot,
+    reportSnapshotByRun,
     isRunning,
     token,
     sessionId,
@@ -369,6 +432,7 @@ export const useAgentStore = defineStore("agent", () => {
     workspace,
     workspaces,
     sessions,
+    sessionsHasMore,
     runs,
     subgoals,
     memoryEntries,
@@ -377,6 +441,8 @@ export const useAgentStore = defineStore("agent", () => {
     agentHandoff,
     addMessage,
     updateReport,
+    getReportHTML,
+    getReportSnapshot,
     setReportQuote,
     clearReportQuote,
     setReportEditState,
@@ -388,6 +454,7 @@ export const useAgentStore = defineStore("agent", () => {
     setToken,
     setWorkspaces,
     setSessions,
+    appendSessions,
     upsertSession,
     upsertRun,
     updateActiveRunStatus,

@@ -3,23 +3,14 @@ package handler
 import (
 	"log"
 	"net/http"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/ifnodoraemon/openDataAnalysis/auth"
+	"github.com/ifnodoraemon/openDataAnalysis/tools"
 )
 
 const ReportExportMaxBodyBytes int64 = 50 * 1024 * 1024
-
-var (
-	exportScriptBlockRe   = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>`)
-	exportDangerousTagRe  = regexp.MustCompile(`(?is)<\s*/?\s*(iframe|object|embed|link|meta|base)\b[^>]*>`)
-	exportEventAttrRe     = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)`)
-	exportRemoteSrcHrefRe = regexp.MustCompile(`(?i)\s+(src|href)\s*=\s*(?:"[^"]*(?:https?|file|data|blob|javascript|vbscript)\s*:[^"]*"|'[^']*(?:https?|file|data|blob|javascript|vbscript)\s*:[^']*'|(?:https?|file|data|blob|javascript|vbscript)\s*:[^\s>]+)`)
-	exportSafeDataImageRe = regexp.MustCompile(`(?i)\s+src\s*=\s*("data:image/(?:png|jpe?g);base64,[a-z0-9+/=]+")`)
-)
 
 func RegisterReportExportRoutes(r chi.Router) {
 	r.Group(func(exports chi.Router) {
@@ -28,21 +19,8 @@ func RegisterReportExportRoutes(r chi.Router) {
 	})
 }
 
-func sanitizeExportHTML(html string) string {
-	protectedImages := map[string]string{}
-	html = exportSafeDataImageRe.ReplaceAllStringFunc(html, func(match string) string {
-		key := "__ODA_SAFE_EXPORT_IMAGE_" + strconv.Itoa(len(protectedImages)) + "__"
-		protectedImages[key] = match
-		return " " + key
-	})
-	html = exportScriptBlockRe.ReplaceAllString(html, "")
-	html = exportDangerousTagRe.ReplaceAllString(html, "")
-	html = exportEventAttrRe.ReplaceAllString(html, "")
-	html = exportRemoteSrcHrefRe.ReplaceAllString(html, "")
-	for key, src := range protectedImages {
-		html = strings.ReplaceAll(html, key, strings.TrimSpace(src))
-	}
-	return strings.TrimSpace(html)
+func sanitizeExportHTML(input string) string {
+	return tools.SanitizeExportHTML(input)
 }
 
 func ConvertReportDOCXHandler(w http.ResponseWriter, r *http.Request) {

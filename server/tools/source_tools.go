@@ -17,18 +17,6 @@ type GovernanceProvider func(context.Context) (service.GovernanceInspection, err
 
 func init() {
 	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		if ctx.SessionSourcesProvider == nil {
-			return nil
-		}
-		return &InspectSessionSourcesTool{Provider: ctx.SessionSourcesProvider, PendingProvider: ctx.PendingFileSourcesProvider}
-	})
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		if ctx.ProfileDetailProvider == nil {
-			return nil
-		}
-		return &InspectSemanticProfileTool{Provider: ctx.ProfileDetailProvider}
-	})
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
 		if ctx.ProfileConfirmer == nil {
 			return nil
 		}
@@ -38,148 +26,103 @@ func init() {
 			WorkspaceID: ctx.WorkspaceID,
 		}
 	})
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		if ctx.GovernanceProvider == nil {
-			return nil
-		}
-		return &InspectGovernanceTool{Provider: ctx.GovernanceProvider}
-	})
 }
 
-type InspectSessionSourcesTool struct {
-	Provider        SessionSourcesProvider
-	PendingProvider PendingFileSourcesProvider
-	parentCtx       context.Context
+// InspectSourcesTool reads the session data-source fact surface. section
+// selects the view: sources, governance, or profile. Every view returns facts
+// only; the tool never ranks, classifies, or recommends.
+type InspectSourcesTool struct {
+	Sources    SessionSourcesProvider
+	Pending    PendingFileSourcesProvider
+	Profile    ProfileDetailProvider
+	Governance GovernanceProvider
+	parentCtx  context.Context
 }
 
-func (t *InspectSessionSourcesTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
-
-func (t *InspectSessionSourcesTool) Name() string { return "state_session_sources_inspect" }
-func (t *InspectSessionSourcesTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-func (t *InspectSessionSourcesTool) Description() string {
-	return "Read current session data-source and snapshot facts, including source type, analysis table, observed size, import mode, profile status, and user patch count. Also lists pending_file_uploads: uploaded workspace files not yet imported into this session (multi-sheet workbooks awaiting selection, or files whose structure the strict importer rejected). A pending file's original bytes are addressable as a code_run_python source_file input, and a CSV file id is importable by data_import_artifact. It does not modify state."
-}
-func (t *InspectSessionSourcesTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
+type sourcesInspectParams struct {
+	Section   string `json:"section"`
+	ProfileID string `json:"profile_id"`
 }
 
-func (t *InspectSessionSourcesTool) Execute(args json.RawMessage) (string, error) {
-	if err := ValidateNoArgs(args); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
-	}
-	if t.Provider == nil {
-		return "", fmt.Errorf("session sources provider is not initialized")
+func (t *InspectSourcesTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
+
+func (t *InspectSourcesTool) Execute(args json.RawMessage) (string, error) {
+	var params sourcesInspectParams
+	if err := decodeToolArgs(args, &params); err != nil {
+		return toolFailure("state_sources_inspect", "invalid_parameters", fmt.Sprintf("failed to parse parameters: %v", err), nil), nil
 	}
 	if t.parentCtx == nil {
-		return "", fmt.Errorf("tool execution context is not initialized")
+		return toolFailure("state_sources_inspect", "missing_execution_context", "tool execution context is not initialized", nil), nil
 	}
-	sources, err := t.Provider(t.parentCtx)
+	switch params.Section {
+	case "sources":
+		return t.inspectSources()
+	case "governance":
+		return t.inspectGovernance()
+	case "profile":
+		return t.inspectProfile(params.ProfileID)
+	default:
+		return toolFailure("state_sources_inspect", "unknown_section", fmt.Sprintf("unknown section: %s", params.Section), nil), nil
+	}
+}
+
+func (t *InspectSourcesTool) inspectSources() (string, error) {
+	if t.Sources == nil {
+		return toolFailure("state_sources_inspect", "provider_not_initialized", "session sources provider is not initialized", nil), nil
+	}
+	sources, err := t.Sources(t.parentCtx)
 	if err != nil {
 		return "", err
 	}
-	var pending []map[string]string
-	if t.PendingProvider != nil {
+	var pending []service.PendingFileSource
+	if t.Pending != nil {
 		// A failed pending-file lookup must be a hard error: returning
 		// success with no pending_file_uploads is indistinguishable from
 		// "nothing pending" and breaks the needs-agent recovery contract.
-		pendingFiles, pendErr := t.PendingProvider(t.parentCtx)
+		pendingFiles, pendErr := t.Pending(t.parentCtx)
 		if pendErr != nil {
 			return "", pendErr
 		}
-		for _, file := range pendingFiles {
-			pending = append(pending, map[string]string{
-				"source_id":    file.SourceID,
-				"display_name": file.DisplayName,
-			})
+		pending = append(pending, pendingFiles...)
+	}
+	// Input completeness is a fact the model can check instead of assuming the
+	// data it sees is all the data there is: an import can truncate rows, skip
+	// dirty rows, or never happen at all (pending uploads).
+	truncatedSources := make([]map[string]interface{}, 0)
+	for _, source := range sources {
+		if !source.ImportTruncated && source.RowsSkipped == 0 {
+			continue
 		}
+		truncatedSources = append(truncatedSources, map[string]interface{}{
+			"source_id":        source.SourceID,
+			"rows_skipped":     source.RowsSkipped,
+			"import_row_limit": source.ImportRowLimit,
+			"import_unbounded": source.ImportUnbounded,
+			"truncated":        source.ImportTruncated,
+		})
 	}
 	payload := map[string]interface{}{
 		"source_count": len(sources),
 		"sources":      sources,
-		"ui_summary":   fmt.Sprintf("当前会话包含 %d 个数据源。", len(sources)),
+		"input_completeness": map[string]interface{}{
+			"complete":             len(truncatedSources) == 0 && len(pending) == 0,
+			"truncated_sources":    truncatedSources,
+			"pending_upload_count": len(pending),
+		},
+		"ui_summary": fmt.Sprintf("当前会话包含 %d 个数据源。", len(sources)),
 	}
 	if len(pending) > 0 {
 		payload["pending_file_uploads"] = pending
 		payload["ui_summary"] = fmt.Sprintf("当前会话包含 %d 个数据源，另有 %d 个待导入的上传文件。", len(sources), len(pending))
 	}
-	return toolSuccess("state_session_sources_inspect", payload), nil
+	return toolSuccess("state_sources_inspect", payload), nil
 }
 
-type InspectSemanticProfileTool struct {
-	Provider  ProfileDetailProvider
-	parentCtx context.Context
-}
-
-func (t *InspectSemanticProfileTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
-
-func (t *InspectSemanticProfileTool) Name() string { return "state_semantic_profile_inspect" }
-func (t *InspectSemanticProfileTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-func (t *InspectSemanticProfileTool) Description() string {
-	return "Read a stored structural profile, its confirmation records, and reusable workspace patches with the same schema signature. Reusable patches are exposed as facts and are not auto-applied. The tool does not modify state or select an interpretation."
-}
-func (t *InspectSemanticProfileTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"profile_id":{"type":"string","description":"The semantic profile ID to inspect"}},"required":["profile_id"]}`)
-}
-
-func (t *InspectSemanticProfileTool) Execute(args json.RawMessage) (string, error) {
-	var params struct {
-		ProfileID string `json:"profile_id"`
+func (t *InspectSourcesTool) inspectGovernance() (string, error) {
+	if t.Governance == nil {
+		return toolFailure("state_sources_inspect", "provider_not_initialized", "governance provider is not initialized", nil), nil
 	}
-	if err := decodeToolArgs(args, &params); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
-	}
-	if t.Provider == nil {
-		return "", fmt.Errorf("profile detail provider is not initialized")
-	}
-	if t.parentCtx == nil {
-		return "", fmt.Errorf("tool execution context is not initialized")
-	}
-	profileJSON, confirmationsJSON, reusablePatchesJSON, err := t.Provider(t.parentCtx, params.ProfileID)
-	if err != nil {
-		return "", err
-	}
-	payload := map[string]interface{}{
-		"profile_id":       params.ProfileID,
-		"profile_json":     json.RawMessage(profileJSON),
-		"confirmations":    json.RawMessage(confirmationsJSON),
-		"reusable_patches": json.RawMessage(reusablePatchesJSON),
-	}
-	return toolSuccess("state_semantic_profile_inspect", payload), nil
-}
-
-type InspectGovernanceTool struct {
-	Provider  GovernanceProvider
-	parentCtx context.Context
-}
-
-func (t *InspectGovernanceTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
-
-func (t *InspectGovernanceTool) Name() string { return "state_governance_inspect" }
-func (t *InspectGovernanceTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-func (t *InspectGovernanceTool) Description() string {
-	return "Read current session source, snapshot, import, profile, warning, reusable-patch, and observation-error facts. It returns no severity ranking, issue classification, or follow-up action."
-}
-func (t *InspectGovernanceTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
-}
-
-func (t *InspectGovernanceTool) Execute(args json.RawMessage) (string, error) {
-	if err := ValidateNoArgs(args); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
-	}
-	if t.Provider == nil {
-		return "", fmt.Errorf("governance provider is not initialized")
-	}
-	if t.parentCtx == nil {
-		return "", fmt.Errorf("tool execution context is not initialized")
-	}
-	inspection, err := t.Provider(t.parentCtx)
+	inspection, err := t.Governance(t.parentCtx)
 	if err != nil {
 		return "", err
 	}
@@ -192,7 +135,28 @@ func (t *InspectGovernanceTool) Execute(args json.RawMessage) (string, error) {
 		"generated_at":         inspection.GeneratedAt,
 		"ui_summary":           fmt.Sprintf("已检查 %d 条数据源事实。", inspection.SourceCount),
 	}
-	return toolSuccess("state_governance_inspect", payload), nil
+	return toolSuccess("state_sources_inspect", payload), nil
+}
+
+func (t *InspectSourcesTool) inspectProfile(profileID string) (string, error) {
+	if strings.TrimSpace(profileID) == "" {
+		return toolFailure("state_sources_inspect", "missing_profile_id", "profile_id is required when section=profile", nil), nil
+	}
+	if t.Profile == nil {
+		return toolFailure("state_sources_inspect", "provider_not_initialized", "profile detail provider is not initialized", nil), nil
+	}
+	profileJSON, confirmationsJSON, reusablePatchesJSON, err := t.Profile(t.parentCtx, profileID)
+	if err != nil {
+		return toolFailure("state_sources_inspect", "profile_lookup_failed", err.Error(), map[string]interface{}{"profile_id": profileID}), nil
+	}
+	payload := map[string]interface{}{
+		"profile_id":       profileID,
+		"profile_json":     json.RawMessage(profileJSON),
+		"confirmations":    json.RawMessage(confirmationsJSON),
+		"reusable_patches": json.RawMessage(reusablePatchesJSON),
+		"ui_summary":       fmt.Sprintf("已加载画像 %s 的详情。", profileID),
+	}
+	return toolSuccess("state_sources_inspect", payload), nil
 }
 
 type ConfirmSourceProfileTool struct {
@@ -203,6 +167,15 @@ type ConfirmSourceProfileTool struct {
 }
 
 func (t *ConfirmSourceProfileTool) SetExecutionContext(ctx context.Context) { t.parentCtx = ctx }
+
+func (t *ConfirmSourceProfileTool) CloneForRun() Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.parentCtx = nil
+	return &clone
+}
 
 func (t *ConfirmSourceProfileTool) Name() string { return "profile_patch_commit" }
 func (t *ConfirmSourceProfileTool) Capability() ToolCapability {

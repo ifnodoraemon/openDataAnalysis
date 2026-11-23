@@ -90,7 +90,7 @@ func TestProvideAskUserResultStoresStructuredToolResult(t *testing.T) {
 						ID: "call_1",
 						Function: LLMFunctionCall{
 							Name:      "user_request_input",
-							Arguments: `{"question":"Choose a value","required":true,"selection_mode":"single","allow_custom":true}`,
+							Arguments: `{"question":"Choose a value","required":true,"selection_mode":"single","allow_custom":true,"options":[{"id":"gross","label":"Gross"}]}`,
 						},
 					},
 				},

@@ -5,10 +5,13 @@ prompt: 请综合分析各渠道 ROI、收入贡献和趋势变化，并生成�
 files:
   - marketing_spend_by_channel_month.csv
   - attributed_revenue_by_channel_month.csv
+answers:
+  - 两张表按渠道和自然月关联；若时间粒度或字段口径不一致，先对齐再比较，并在报告中写明关联口径。
 acceptance:
-  terminal_types: [run_completed]
+  terminal_types: [run_completed, user_request_input]
   report_finalized: true
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 多表关联的键和粒度有数据依据。
   - 不否认实际存在的可验证关联。

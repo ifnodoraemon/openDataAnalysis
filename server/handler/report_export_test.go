@@ -60,6 +60,39 @@ func TestSanitizeExportHTMLPreservesSafeDataImage(t *testing.T) {
 	}
 }
 
+func TestSanitizeExportHTMLBlocksEntityEncodedAndMediaVectors(t *testing.T) {
+	t.Parallel()
+
+	input := `<html><head>
+	<link rel="stylesheet" href="https://evil.example/x.css">
+	<style>@import url('https://evil.example/y.css'); body{background:u/*x*/rl(https://evil.example/z.png)}</style>
+	</head><body>
+	<svg onload="alert(1)"><circle/></svg>
+	<audio src="/etc/passwd"></audio>
+	<video src="https://evil.example/v.mp4"></video>
+	<object data="/etc/passwd"></object>
+	<embed src="/etc/passwd">
+	<img src="&#102;ile:///etc/passwd">
+	<img src="data:image/jpeg;base64,/9j/4AAQ">
+	<img src="data:image/svg+xml;base64,PHN2Zz4=">
+	<a href="/etc/passwd">bad local</a>
+	</body></html>`
+
+	out := sanitizeExportHTML(input)
+	lower := strings.ToLower(out)
+	for _, bad := range []string{
+		"<link", "<svg", "<audio", "<video", "<object", "<embed",
+		"@import", "url(", "evil.example", "file:///etc/passwd", "/etc/passwd", "data:image/svg+xml",
+	} {
+		if strings.Contains(lower, bad) {
+			t.Fatalf("expected sanitized export html to drop %q, got: %s", bad, out)
+		}
+	}
+	if !strings.Contains(out, `src="data:image/jpeg;base64,/9j/4AAQ"`) {
+		t.Fatalf("expected jpeg data image to survive, got: %s", out)
+	}
+}
+
 func TestRegisterReportExportRoutesAllowsRequestsAboveDefaultAPILimit(t *testing.T) {
 	t.Parallel()
 

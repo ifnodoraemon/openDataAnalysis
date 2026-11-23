@@ -43,15 +43,26 @@ func (r *SessionRepository) GetByID(ctx context.Context, sessionID string) (*dom
 }
 
 func (r *SessionRepository) ListByUserWorkspace(ctx context.Context, userID, workspaceID string, limit int) ([]domain.Session, error) {
+	sessions, _, err := r.ListByUserWorkspacePaged(ctx, userID, workspaceID, limit, 0)
+	return sessions, err
+}
+
+func (r *SessionRepository) ListByUserWorkspacePaged(ctx context.Context, userID, workspaceID string, limit, offset int) ([]domain.Session, bool, error) {
 	if limit <= 0 {
 		limit = 20
 	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	rows, err := r.db.Query(ctx,
-		`SELECT id, workspace_id, user_id, title, status, last_run_id, created_at, updated_at, last_seen_at FROM sessions WHERE user_id = $1 AND workspace_id = $2 ORDER BY last_seen_at DESC, created_at DESC LIMIT $3`,
-		userID, workspaceID, limit,
+		`SELECT id, workspace_id, user_id, title, status, last_run_id, created_at, updated_at, last_seen_at FROM sessions WHERE user_id = $1 AND workspace_id = $2 ORDER BY last_seen_at DESC, created_at DESC, id DESC LIMIT $3 OFFSET $4`,
+		userID, workspaceID, limit+1, offset,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list sessions by user workspace: %w", err)
+		return nil, false, fmt.Errorf("failed to list sessions by user workspace: %w", err)
 	}
 	defer rows.Close()
 
@@ -60,15 +71,19 @@ func (r *SessionRepository) ListByUserWorkspace(ctx context.Context, userID, wor
 		var session domain.Session
 		var status string
 		if err := rows.Scan(&session.ID, &session.WorkspaceID, &session.UserID, &session.Title, &status, &session.LastRunID, &session.CreatedAt, &session.UpdatedAt, &session.LastSeenAt); err != nil {
-			return nil, fmt.Errorf("failed to scan session: %w", err)
+			return nil, false, fmt.Errorf("failed to scan session: %w", err)
 		}
 		session.Status = domain.SessionStatus(status)
 		sessions = append(sessions, session)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating sessions: %w", err)
+		return nil, false, fmt.Errorf("error iterating sessions: %w", err)
 	}
-	return sessions, nil
+	hasMore := len(sessions) > limit
+	if hasMore {
+		sessions = sessions[:limit]
+	}
+	return sessions, hasMore, nil
 }
 
 func (r *SessionRepository) ListExpired(ctx context.Context, cutoff time.Time, limit int) ([]domain.Session, error) {

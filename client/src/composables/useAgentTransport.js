@@ -1,6 +1,7 @@
 import { ref, watch } from "vue";
 import { useAgentStore } from "../stores/agent.js";
 import { useDataSourceStore } from "../stores/datasource.js";
+import { formatHttpErrorText } from "../utils/httpError.js";
 import {
   applyRuntimeState,
   deserializeRunMessages,
@@ -9,6 +10,7 @@ import {
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const AUTH_EXEMPT_PATHS = new Set(["/api/auth/login", "/api/auth/register"]);
 
 const connected = ref(false);
@@ -21,6 +23,8 @@ let reconnectDelay = RECONNECT_BASE_DELAY_MS;
 // reconnects as last_event_id so the server replays anything missed.
 let lastEventId = "";
 let watchedSessionStore = null;
+let openSessionSeq = 0;
+let openRunSeq = 0;
 
 export function useAgentTransport() {
   const store = useAgentStore();
@@ -33,15 +37,36 @@ export function useAgentTransport() {
   }
 
   async function request(url, options = {}) {
-    const res = await fetch(url, { credentials: "include", ...options });
-    if (!res.ok) {
-      if (res.status === 401 && !AUTH_EXEMPT_PATHS.has(url)) {
-        disconnect();
-        store.logout();
-      }
-      throw new Error(await res.text());
+    const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, defaultMessage, ...fetchOpts } =
+      options;
+    let controller = null;
+    let timerId = null;
+    if (!fetchOpts.signal && typeof AbortController !== "undefined" && timeoutMs > 0) {
+      controller = new AbortController();
+      fetchOpts.signal = controller.signal;
+      timerId = setTimeout(() => controller.abort(), timeoutMs);
     }
-    return res;
+    try {
+      const res = await fetch(url, { credentials: "include", ...fetchOpts });
+      if (!res.ok) {
+        if (res.status === 401 && !AUTH_EXEMPT_PATHS.has(url)) {
+          disconnect();
+          store.logout();
+        }
+        const raw = await res.text().catch(() => "");
+        throw new Error(
+          formatHttpErrorText(raw, res.status, defaultMessage || "请求失败"),
+        );
+      }
+      return res;
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        throw new Error("请求超时，请稍后重试");
+      }
+      throw err;
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+    }
   }
 
   function closeEventSource() {
@@ -68,9 +93,10 @@ export function useAgentTransport() {
   }
 
   async function verifyAuthAndReconnect() {
+    const sessionBefore = store.sessionId;
     let unauthorized = false;
     try {
-      const res = await fetch("/api/bootstrap", {
+      const res = await fetch("/api/bootstrap?limit=1", {
         headers: authHeaders(),
         credentials: "include",
       });
@@ -81,6 +107,9 @@ export function useAgentTransport() {
     if (unauthorized) {
       disconnect();
       store.logout();
+      return;
+    }
+    if (!store.token || store.sessionId !== sessionBefore) {
       return;
     }
     scheduleReconnect();
@@ -121,6 +150,7 @@ export function useAgentTransport() {
         reconnectDelay = RECONNECT_BASE_DELAY_MS;
         connected.value = true;
         store.setConnectionState("connected");
+        connectPromise = null;
         if (lastEventId) {
           // This open is a reconnect: replayed events already restore most
           // state, but run status persisted server-side is the source of
@@ -195,15 +225,26 @@ export function useAgentTransport() {
   }
 
   async function resyncSessionState() {
-    if (!store.sessionId) return;
-    const res = await request(`/api/sessions/${store.sessionId}`, {
+    const targetSessionId = store.sessionId;
+    if (!targetSessionId) return;
+    const res = await request(`/api/sessions/${targetSessionId}`, {
       headers: authHeaders(),
     });
+    if (store.sessionId !== targetSessionId) return;
     const data = await res.json();
     store.setRuns(data.runs || []);
-    applyRuntimeState(data.runtimeState, store);
+    const targetRunId = store.selectedRunId || store.activeRunId || "";
+    applyRuntimeState(data.runtimeState, store, targetRunId);
+    if (targetRunId) {
+      await openRun(targetRunId).catch((err) => {
+        console.warn("重连后补齐任务消息失败", err);
+      });
+    }
     const activeRun = store.getRun(store.activeRunId);
-    if (activeRun && ["completed", "failed", "cancelled"].includes(activeRun.status)) {
+    if (
+      activeRun &&
+      ["completed", "failed", "cancelled"].includes(activeRun.status)
+    ) {
       store.finishRun();
     }
   }
@@ -247,7 +288,7 @@ export function useAgentTransport() {
     store.setBootstrapState("loading");
     try {
       await bootstrap();
-      await connect();
+      connect().catch(err => console.warn('SSE initial connect failed, will retry:', err));
       store.setBootstrapState("idle");
     } catch (error) {
       store.setBootstrapState(
@@ -260,23 +301,51 @@ export function useAgentTransport() {
 
   async function bootstrap() {
     if (!store.token) throw new Error("未登录");
-    const res = await request("/api/bootstrap", {
+    const res = await request("/api/bootstrap?limit=20&offset=0", {
       headers: authHeaders(),
     });
     const data = await res.json();
     store.setIdentity(data.user, data.workspace);
     store.setWorkspaces(data.workspaces);
+    if (Array.isArray(data.sessions)) {
+      store.setSessions(
+        data.sessions,
+        Boolean(data.sessions_has_more ?? data.has_more),
+      );
+    }
     if (data.session?.id) {
       store.setSession(data.session.id);
       await Promise.allSettled([
         dataSourceStore.fetchSessionSources(data.session.id),
         dataSourceStore.fetchWorkspaceDataSources(),
       ]);
+      if (!Array.isArray(data.sessions)) {
+        await loadSessions().catch((err) => {
+          console.warn("加载会话列表失败", err);
+        });
+      }
       // Restore the latest conversation so a page reload shows history.
       if (data.runs?.length) {
         store.setRuns(data.runs || []);
         await restoreLatestRunMessages(data.runs);
+        restoreActiveRunState(data.runs);
       }
+    } else if (!Array.isArray(data.sessions)) {
+      await loadSessions().catch((err) => {
+        console.warn("加载会话列表失败", err);
+      });
+    }
+  }
+
+  function restoreActiveRunState(runs) {
+    const latestRun = latestRunOf(runs || []);
+    if (
+      latestRun &&
+      (latestRun.status === "running" || latestRun.status === "waiting_user_input")
+    ) {
+      store.activeRunId = latestRun.id;
+      store.selectedRunId = latestRun.id;
+      store.setRunning(latestRun.status === "running");
     }
   }
 
@@ -335,6 +404,7 @@ export function useAgentTransport() {
     const data = await res.json();
     if (!data.session?.id) throw new Error("创建会话响应缺少会话 ID");
     store.setSession(data.session.id);
+    store.upsertSession(data.session);
     return data.session;
   }
 
@@ -392,6 +462,15 @@ export function useAgentTransport() {
           }),
         });
         const data = await res.json();
+        if (data.status === "queued") {
+          // A run is already active: this message is a supplement for it and
+          // will be delivered at the next step instead of starting a new run.
+          store.addMessage({
+            type: "assistant_status",
+            content: "补充已排队，将在当前任务的下一步生效。",
+          });
+          return true;
+        }
         if (!data.run_id) throw new Error("启动任务响应缺少任务 ID");
         store.startRun(data.run_id);
         store.upsertRun({
@@ -404,7 +483,11 @@ export function useAgentTransport() {
       }
       return true;
     } catch (err) {
-      store.finishRun();
+      // A rejected answer must not clear the active run: the server still holds
+      // the question open, and dropping the local waiting state would strand
+      // the user with no way to retry or to abandon it.
+      if (!isAnsweringUserRequest) store.finishRun();
+      store.setRunning(false);
       store.addMessage({
         type: "error",
         content: err instanceof Error ? err.message : "消息发送失败",
@@ -429,32 +512,75 @@ export function useAgentTransport() {
     }
   }
 
-  async function loadSessions() {
-    const res = await request("/api/sessions", {
+  async function loadSessions({ append = false, limit = 20, offset } = {}) {
+    const nextOffset =
+      typeof offset === "number"
+        ? offset
+        : append
+          ? store.sessions.length
+          : 0;
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(nextOffset),
+    });
+    const res = await request(`/api/sessions?${params.toString()}`, {
       headers: authHeaders(),
     });
     const data = await res.json();
-    store.setSessions(data.sessions || []);
+    const list = data.sessions || [];
+    const hasMore = Boolean(data.has_more);
+    if (append) {
+      store.appendSessions(list, hasMore);
+    } else {
+      store.setSessions(list, hasMore);
+    }
+    return data;
+  }
+
+  async function fetchSessionRuns(sessionId, { limit = 50, offset = 0 } = {}) {
+    if (!sessionId) return { runs: [], has_more: false };
+    const params = new URLSearchParams({
+      session_id: sessionId,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    const res = await request(`/api/runs?${params.toString()}`, {
+      headers: authHeaders(),
+    });
+    return await res.json();
   }
 
   async function openSession(sessionId) {
+    const seq = ++openSessionSeq;
     const res = await request(`/api/sessions/${sessionId}`, {
       headers: authHeaders(),
     });
+    if (seq !== openSessionSeq) return null;
     const data = await res.json();
     if (data.session?.id !== sessionId) throw new Error("会话响应与请求不一致");
     const switchingSessions = store.sessionId !== sessionId;
-    store.setSession(data.session.id);
     if (switchingSessions) {
       // Switching sessions must not keep the previous session's chat on
       // screen; the latest run's messages load right below.
       store.setMessages([]);
+      store.setSelectedRun("");
       store.finishRun();
     }
+    store.setSession(data.session.id);
     store.setRuns(data.runs || []);
-    applyRuntimeState(data.runtimeState, store);
-    await dataSourceStore.fetchSessionSources(sessionId);
+    const latestRun = latestRunOf(data.runs || []);
+    applyRuntimeState(data.runtimeState, store, latestRun?.id || "");
+    try {
+      await dataSourceStore.fetchSessionSources(sessionId);
+    } catch (err) {
+      console.warn("加载会话数据源失败", err);
+    }
+    if (seq !== openSessionSeq) return null;
     await restoreLatestRunMessages(data.runs || []);
+    if (seq !== openSessionSeq) return null;
+
+    restoreActiveRunState(data.runs || []);
+    return data.session;
   }
 
   function latestRunOf(runs) {
@@ -484,14 +610,16 @@ export function useAgentTransport() {
   }
 
   async function openRun(runId) {
+    const seq = ++openRunSeq;
     const res = await request(`/api/runs/${runId}`, {
       headers: authHeaders(),
     });
+    if (seq !== openRunSeq) return null;
     const data = await res.json();
     if (data.run?.id !== runId) throw new Error("任务响应与请求不一致");
     store.setSelectedRun(runId);
     store.setMessages(deserializeRunMessages(data.messages));
-    applyRuntimeState(data.runtimeState, store);
+    applyRuntimeState(data.runtimeState, store, runId);
     return data.run;
   }
 
@@ -524,18 +652,31 @@ export function useAgentTransport() {
       method: "DELETE",
       headers: authHeaders(),
     });
+    const deletingCurrent = store.sessionId === sessionId;
     await loadSessions();
-    if (store.sessionId === sessionId) {
+    if (deletingCurrent) {
       disconnect();
       store.resetAnalysis();
+      if (store.sessions.length > 0) {
+        await openSession(store.sessions[0].id);
+      } else {
+        store.addMessage({
+          type: "assistant_status",
+          content:
+            "当前会话已删除。可直接在下方输入分析需求，或点击左侧「新建分析」创建新会话。",
+        });
+      }
     }
   }
 
   async function createNewSession() {
     disconnect();
     store.resetAnalysis();
+    dataSourceStore.sessionSources = [];
     const session = await createSession();
-    await connect();
+    await connect().catch((err) => {
+      console.warn("SSE connect on new session failed, will retry:", err);
+    });
     return session;
   }
 
@@ -548,6 +689,7 @@ export function useAgentTransport() {
     register,
     switchWorkspace,
     loadSessions,
+    fetchSessionRuns,
     openSession,
     openRun,
     disconnect,

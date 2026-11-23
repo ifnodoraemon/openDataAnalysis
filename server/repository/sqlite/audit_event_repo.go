@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type AuditEventRepository struct{ db *sql.DB }
+type AuditEventRepository struct{ db DBTX }
 
-func NewAuditEventRepository(db *sql.DB) *AuditEventRepository {
+func NewAuditEventRepository(db DBTX) *AuditEventRepository {
 	return &AuditEventRepository{db: db}
 }
 

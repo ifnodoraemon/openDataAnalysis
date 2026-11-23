@@ -10,66 +10,10 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/tools"
 )
 
-func init() {
-	tools.RegisterGlobalTool(func(ctx tools.ToolContext) tools.Tool {
-		if ctx.Subgoals == nil {
-			return nil
-		}
-		manager, ok := ctx.Subgoals.(*SubgoalManager)
-		if !ok {
-			panic("tool context subgoals has an invalid type")
-		}
-		return &InspectGoalsTool{Subgoals: manager}
-	})
-	tools.RegisterGlobalTool(func(ctx tools.ToolContext) tools.Tool {
-		if ctx.ReportState == nil {
-			return nil
-		}
-		return &InspectReportStateTool{ReportState: ctx.ReportState, Subgoals: ctx.Subgoals}
-	})
-	tools.RegisterGlobalTool(func(ctx tools.ToolContext) tools.Tool {
-		if ctx.EditState == nil {
-			return nil
-		}
-		return &InspectReportEditStateTool{
-			EditState:   ctx.EditState,
-			ReportState: ctx.ReportState,
-		}
-	})
-	tools.RegisterGlobalTool(func(tools.ToolContext) tools.Tool {
-		return &InspectToolResultTool{}
-	})
-}
-
 // InspectToolResultTool reads back a tool result that was too large to keep in
 // the conversation. The conversation carries a bounded preview plus a
 // full_result_id; this tool returns any window of that payload.
 type InspectToolResultTool struct{}
-
-func (t *InspectToolResultTool) Name() string {
-	return "state_tool_result_inspect"
-}
-
-func (t *InspectToolResultTool) Capability() tools.ToolCapability {
-	return tools.ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-
-func (t *InspectToolResultTool) Description() string {
-	return "Read a window of a tool result that was spilled because it was too large for the conversation. Takes the full_result_id reported by the truncated result and returns that slice of the stored payload with its total length. It reads only results this runtime spilled and does not modify any state."
-}
-
-func (t *InspectToolResultTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{
-		"type": "object",
-		"additionalProperties": false,
-		"properties": {
-			"result_id": {"type": "string", "description": "The full_result_id of a spilled tool result."},
-			"offset": {"type": "integer", "minimum": 0, "description": "Rune offset into the stored payload. Defaults to 0."},
-			"limit": {"type": "integer", "minimum": 1, "maximum": 6000, "description": "Maximum runes to return. Defaults to 6000."}
-		},
-		"required": ["result_id"]
-	}`)
-}
 
 func (t *InspectToolResultTool) Execute(args json.RawMessage) (string, error) {
 	var payload struct {
@@ -101,21 +45,6 @@ type InspectGoalsTool struct {
 	Subgoals *SubgoalManager
 }
 
-func (t *InspectGoalsTool) Name() string {
-	return "state_goal_inspect"
-}
-func (t *InspectGoalsTool) Capability() tools.ToolCapability {
-	return tools.ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-
-func (t *InspectGoalsTool) Description() string {
-	return "Read the fact state of the goal tree. Returns goal count, status distribution, active root goals, and active branches blocking closure; does not modify any state."
-}
-
-func (t *InspectGoalsTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
-}
-
 func (t *InspectGoalsTool) Execute(args json.RawMessage) (string, error) {
 	if err := tools.ValidateNoArgs(args); err != nil {
 		return "", fmt.Errorf("failed to parse parameters: %w", err)
@@ -134,30 +63,14 @@ func (t *InspectGoalsTool) Execute(args json.RawMessage) (string, error) {
 
 type InspectReportStateTool struct {
 	ReportState *tools.ReportState
+	// EditState is the same scope the report action tools enforce. Exposing it
+	// here means the model reads the active edit scope from the report facts
+	// instead of paying for a second observation tool that shadows this state.
+	EditState *tools.ReportEditState
 	// Subgoals is the same checker report_finalize consults. Exposing its
 	// verdict here means the observation surface states the precondition the
 	// action enforces, instead of the model discovering it by failing.
 	Subgoals tools.SubgoalChecker
-}
-
-type InspectReportEditStateTool struct {
-	EditState   *tools.ReportEditState
-	ReportState *tools.ReportState
-}
-
-func (t *InspectReportStateTool) Name() string {
-	return "state_report_inspect"
-}
-func (t *InspectReportStateTool) Capability() tools.ToolCapability {
-	return tools.ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-
-func (t *InspectReportStateTool) Description() string {
-	return "Read the fact view of the current report state. Returns blocks, charts, reference relationships, delivery_state, and finalize completeness counts. Block ids and titles are the stable references for addressing existing sections when the user asks to revise a specific part. Does not modify any state."
-}
-
-func (t *InspectReportStateTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
 }
 
 func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
@@ -171,16 +84,20 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 	t.ReportState.RLock()
 
 	type reportBlockSnapshot struct {
-		ID         string   `json:"id"`
-		Kind       string   `json:"kind"`
-		Title      string   `json:"title,omitempty"`
-		ChartID    string   `json:"chart_id,omitempty"`
-		ChartRefs  []string `json:"chart_refs,omitempty"`
-		HasContent bool     `json:"has_content"`
+		ID          string   `json:"id"`
+		Kind        string   `json:"kind"`
+		Title       string   `json:"title,omitempty"`
+		ChartID     string   `json:"chart_id,omitempty"`
+		ChartRefs   []string `json:"chart_refs,omitempty"`
+		SourceCount int      `json:"source_count"`
+		Sources     []string `json:"sources,omitempty"`
+		HasContent  bool     `json:"has_content"`
 	}
 
 	blocks := make([]reportBlockSnapshot, 0, len(t.ReportState.Blocks))
 	referenceCounts := make(map[string]int)
+	groundedBlockCount := 0
+	var ungroundedBlocks []string
 	for _, block := range t.ReportState.Blocks {
 		refs := tools.ChartReferences(block.Content)
 		if block.Kind == "chart" && block.ChartID != "" {
@@ -189,18 +106,28 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 		for _, ref := range refs {
 			referenceCounts[ref]++
 		}
+		sources := formatEvidenceRefStrings(block.Sources)
+		hasContent := strings.TrimSpace(block.Content) != ""
+		if len(sources) > 0 {
+			groundedBlockCount++
+		} else if block.Kind == "chart" || hasContent {
+			ungroundedBlocks = append(ungroundedBlocks, block.ID)
+		}
 		blocks = append(blocks, reportBlockSnapshot{
-			ID:         block.ID,
-			Kind:       block.Kind,
-			Title:      block.Title,
-			ChartID:    block.ChartID,
-			ChartRefs:  refs,
-			HasContent: strings.TrimSpace(block.Content) != "",
+			ID:          block.ID,
+			Kind:        block.Kind,
+			Title:       block.Title,
+			ChartID:     block.ChartID,
+			ChartRefs:   refs,
+			SourceCount: len(sources),
+			Sources:     sources,
+			HasContent:  hasContent,
 		})
 	}
 
 	chartIDs := make([]string, 0, len(t.ReportState.Charts))
 	chartSet := make(map[string]struct{}, len(t.ReportState.Charts))
+	var ungroundedCharts []string
 	for _, chart := range t.ReportState.Charts {
 		chartID := chart.ID
 		if chartID == "" {
@@ -208,8 +135,12 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 		}
 		chartIDs = append(chartIDs, chartID)
 		chartSet[chartID] = struct{}{}
+		if len(chart.Sources) == 0 {
+			ungroundedCharts = append(ungroundedCharts, chartID)
+		}
 	}
 	sort.Strings(chartIDs)
+	sort.Strings(ungroundedCharts)
 
 	var unreferencedCharts []string
 	for _, chartID := range chartIDs {
@@ -248,6 +179,8 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 	}
 	finalizeIssueCount := len(finalizeIssues)
 
+	uiSummary := fmt.Sprintf("当前报告包含 %d 个可渲染内容块和 %d 个图表。", renderableBlockCount, len(chartIDs))
+
 	payload := map[string]interface{}{
 		"ok":                       true,
 		"tool":                     "state_report_inspect",
@@ -262,6 +195,9 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 		"unreferenced_charts":      unreferencedCharts,
 		"missing_chart_references": missingChartRefs,
 		"duplicated_chart_refs":    duplicated,
+		"grounded_block_count":     groundedBlockCount,
+		"ungrounded_blocks":        ungroundedBlocks,
+		"ungrounded_charts":        ungroundedCharts,
 		"has_content":              delivery.HasContent,
 		"delivery_state":           delivery.DeliveryState,
 		"is_finalized":             delivery.IsFinalized,
@@ -270,89 +206,72 @@ func (t *InspectReportStateTool) Execute(args json.RawMessage) (string, error) {
 		"final_author":             delivery.FinalAuthor,
 		"finalize_issue_count":     len(finalizeIssues),
 		"finalize_issues":          finalizeIssues,
-		"ui_summary":               fmt.Sprintf("当前报告包含 %d 个可渲染内容块和 %d 个图表。", renderableBlockCount, len(chartIDs)),
 	}
+	if t.EditState != nil {
+		payload["edit_scope_active"] = t.EditState.Active()
+		if t.EditState.Active() {
+			editScope, editSummary := describeEditScopeFacts(t.EditState, t.ReportState)
+			payload["edit_scope"] = editScope
+			uiSummary += " " + editSummary
+		}
+	}
+	payload["ui_summary"] = uiSummary
 	return marshalToolPayload(payload)
 }
 
-func (t *InspectReportEditStateTool) Name() string {
-	return "state_report_edit_inspect"
-}
-func (t *InspectReportEditStateTool) Capability() tools.ToolCapability {
-	return tools.ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
+// describeEditScopeFacts returns the fact view of the active report edit
+// scope. The grounded target block or chart is included only when the scope
+// names one.
+func describeEditScopeFacts(editState *tools.ReportEditState, reportState *tools.ReportState) (map[string]interface{}, string) {
+	payload := editState.Snapshot()
+	if reportState != nil && editState.Active() {
+		reportState.RLock()
+		if editState.TargetBlockID != "" {
+			if block, ok := findEditTargetBlock(reportState, editState.TargetBlockID); ok {
+				payload["target_block"] = map[string]interface{}{
+					"id":       block.ID,
+					"kind":     block.Kind,
+					"title":    block.Title,
+					"chart_id": block.ChartID,
+					"content":  block.Content,
+				}
+			}
+		}
+		if editState.TargetChartID != "" {
+			if chart, ok := findEditTargetChart(reportState, editState.TargetChartID); ok {
+				payload["target_chart"] = map[string]interface{}{
+					"id":     chart.ID,
+					"width":  chart.Width,
+					"height": chart.Height,
+					"option": chart.Option,
+				}
+			}
+		}
+		reportState.RUnlock()
+	}
+	return payload, describeEditScopeUISummary(editState)
 }
 
-func (t *InspectReportEditStateTool) Description() string {
-	return "Read the fact state of the current report edit scope. Returns whether the active scope is whole-report, partial-block, partial-selection, partial-chart, or layout, plus grounded target facts and selection anchors when applicable. Does not modify any state."
-}
-
-func (t *InspectReportEditStateTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`)
-}
-
-func (t *InspectReportEditStateTool) Execute(args json.RawMessage) (string, error) {
-	if err := tools.ValidateNoArgs(args); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
+// describeEditScopeUISummary states the active scope in one sentence.
+func describeEditScopeUISummary(editState *tools.ReportEditState) string {
+	if !editState.Active() {
+		return "当前没有活动的报告编辑范围。"
 	}
-	if t.EditState == nil {
-		return "", fmt.Errorf("report edit state is not initialized")
+	switch editState.ScopeKind() {
+	case "whole_report":
+		return "当前正在编辑整份报告。"
+	case "layout":
+		return "当前正在编辑报告布局。"
+	case "partial_chart":
+		return fmt.Sprintf("当前正在局部编辑图表 %s。", editState.TargetChartID)
+	case "partial_selection":
+		if editState.SelectionRangeSet && editState.SelectionEnd > editState.SelectionStart {
+			return fmt.Sprintf("当前正在局部编辑内容块 %s 的 %d-%d 区间。", editState.TargetBlockID, editState.SelectionStart, editState.SelectionEnd)
+		}
+		return fmt.Sprintf("当前正在局部编辑内容块 %s。", editState.TargetBlockID)
+	default:
+		return fmt.Sprintf("当前正在局部编辑内容块 %s。", editState.TargetBlockID)
 	}
-	payload := t.EditState.Snapshot()
-	if t.ReportState != nil && t.EditState.Active() && t.EditState.TargetBlockID != "" {
-		t.ReportState.RLock()
-		if block, ok := findEditTargetBlock(t.ReportState, t.EditState.TargetBlockID); ok {
-			payload["target_block"] = map[string]interface{}{
-				"id":       block.ID,
-				"kind":     block.Kind,
-				"title":    block.Title,
-				"chart_id": block.ChartID,
-				"content":  block.Content,
-			}
-		}
-		if chart, ok := findEditTargetChart(t.ReportState, t.EditState.TargetChartID); ok {
-			payload["target_chart"] = map[string]interface{}{
-				"id":     chart.ID,
-				"width":  chart.Width,
-				"height": chart.Height,
-				"option": chart.Option,
-			}
-		}
-		t.ReportState.RUnlock()
-	} else if t.ReportState != nil && t.EditState.Active() && t.EditState.TargetChartID != "" {
-		t.ReportState.RLock()
-		if chart, ok := findEditTargetChart(t.ReportState, t.EditState.TargetChartID); ok {
-			payload["target_chart"] = map[string]interface{}{
-				"id":     chart.ID,
-				"width":  chart.Width,
-				"height": chart.Height,
-				"option": chart.Option,
-			}
-		}
-		t.ReportState.RUnlock()
-	}
-	payload["ok"] = true
-	payload["tool"] = "state_report_edit_inspect"
-	if active, _ := payload["active"].(bool); active {
-		switch t.EditState.ScopeKind() {
-		case "whole_report":
-			payload["ui_summary"] = "当前正在编辑整份报告。"
-		case "layout":
-			payload["ui_summary"] = "当前正在编辑报告布局。"
-		case "partial_chart":
-			payload["ui_summary"] = fmt.Sprintf("当前正在局部编辑图表 %s。", t.EditState.TargetChartID)
-		case "partial_selection":
-			if t.EditState.SelectionRangeSet && t.EditState.SelectionEnd > t.EditState.SelectionStart {
-				payload["ui_summary"] = fmt.Sprintf("当前正在局部编辑内容块 %s 的 %d-%d 区间。", t.EditState.TargetBlockID, t.EditState.SelectionStart, t.EditState.SelectionEnd)
-			} else {
-				payload["ui_summary"] = fmt.Sprintf("当前正在局部编辑内容块 %s。", t.EditState.TargetBlockID)
-			}
-		default:
-			payload["ui_summary"] = fmt.Sprintf("当前正在局部编辑内容块 %s。", t.EditState.TargetBlockID)
-		}
-	} else {
-		payload["ui_summary"] = "当前没有活动的报告编辑范围。"
-	}
-	return marshalToolPayload(payload)
 }
 
 func findEditTargetBlock(state *tools.ReportState, blockID string) (tools.ReportBlock, bool) {
@@ -385,4 +304,28 @@ func marshalToolPayload(payload map[string]interface{}) (string, error) {
 		return "", err
 	}
 	return string(encoded), nil
+}
+
+func formatEvidenceRefStrings(refs []tools.EvidenceRef) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		switch ref.Kind {
+		case "result":
+			if ref.ResultID != "" {
+				out = append(out, "result:"+ref.ResultID)
+			}
+		case "artifact":
+			if ref.ArtifactID != "" {
+				out = append(out, "artifact:"+ref.ArtifactID)
+			}
+		case "chart":
+			if ref.ChartID != "" {
+				out = append(out, "chart:"+ref.ChartID)
+			}
+		}
+	}
+	return out
 }

@@ -37,6 +37,14 @@
   --topbar-height: 50px;
   --transition-fast: 0.15s ease;
   --transition-normal: 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Additional accent and utility variables */
+  --accent-green: #22c55e;
+  --accent-orange: #f59e0b;
+  --text-primary: #111827;
+  --accent: #2563eb;
+  --border-light: #e5e7eb;
+  --nav-height: 48px;
 }
 
 * {
@@ -111,4 +119,26 @@ body {
 }
 .fade-leave-to {
   opacity: 0;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulseGlow {
+  0%, 100% {
+    opacity: 0.3;
+    box-shadow: 0 0 4px rgba(37, 99, 235, 0.2);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 12px rgba(37, 99, 235, 0.5);
+  }
+}
+
+@keyframes pulse {
+  0% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.05); opacity: 0.7; }
+  100% { transform: scale(1); opacity: 1; }
 }

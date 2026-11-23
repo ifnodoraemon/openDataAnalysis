@@ -267,8 +267,11 @@ func ChartReferences(content string) []string {
 	}
 	refs := make([]string, 0, len(matches))
 	for _, match := range matches {
-		if len(match) > 1 && match[1] != "" && match[1] == strings.TrimSpace(match[1]) {
-			refs = append(refs, match[1])
+		if len(match) > 1 {
+			trimmed := strings.TrimSpace(match[1])
+			if trimmed != "" {
+				refs = append(refs, trimmed)
+			}
 		}
 	}
 	return refs

@@ -30,11 +30,14 @@ func (s *ReportState) BlockContentHashes() map[string]string {
 	for _, chart := range s.Charts {
 		charts[chart.ID] = chart.Option
 	}
-	// Layout applies to the whole document, so it belongs to every block's hash.
+	// Title, author, and layout apply to the whole document, so they belong to
+	// every block's hash.
 	layoutDigest := digestOf(struct {
-		CustomCSS string
-		BodyClass string
-	}{s.Layout.CustomCSS, s.Layout.BodyClass})
+		FinalTitle  string
+		FinalAuthor string
+		CustomCSS   string
+		BodyClass   string
+	}{s.FinalTitle, s.FinalAuthor, s.Layout.CustomCSS, s.Layout.BodyClass})
 
 	for _, block := range s.Blocks {
 		chartIDs := make([]string, 0, 1)
@@ -65,7 +68,8 @@ func (s *ReportState) BlockContentHashes() map[string]string {
 func digestOf(value interface{}) string {
 	encoded, err := json.Marshal(value)
 	if err != nil {
-		return ""
+		errSum := sha256.Sum256([]byte(err.Error()))
+		return "error_" + hex.EncodeToString(errSum[:])[:24]
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])[:32]

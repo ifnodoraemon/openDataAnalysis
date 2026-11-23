@@ -335,13 +335,7 @@ func finalizeAndPersistReport(ctx context.Context, sess *session.Session, identi
 	})
 	if err != nil {
 		log.Printf("save final report failed run_id=%s err=%v", runID, err)
-		errEv := agent.RuntimeEvent{
-			Type: agent.EventError,
-			Data: agent.ErrorData{Message: "保存最终报告失败"},
-		}
-		msg, persistErr := saveEventToDB(ctx, sess.WorkspaceID, sess.ID, runID, errEv)
-		sendSessionEvent(sess.ID, runID, errEv, persistedMessageID(msg))
-		return errors.Join(err, persistErr)
+		return err
 	}
 	finalEv := agent.RuntimeEvent{
 		Type: agent.EventReportFinal,

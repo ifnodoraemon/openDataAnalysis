@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ifnodoraemon/openDataAnalysis/metrics"
 )
@@ -13,9 +14,6 @@ func init() {
 		return &ManageReportBlocksTool{ReportState: ctx.ReportState, EditState: ctx.EditState}
 	})
 	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		return &ConfigureReportTool{ReportState: ctx.ReportState, EditState: ctx.EditState}
-	})
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
 		return &FinalizeReportTool{
 			ReportState: ctx.ReportState,
 			Subgoals:    ctx.Subgoals,
@@ -23,9 +21,13 @@ func init() {
 	})
 }
 
-type ConfigureReportTool struct {
-	ReportState *ReportState
-	EditState   *ReportEditState
+// reportManageParams is the one argument contract for report_manage_blocks.
+// Block mutations and layout mutations target the same report state, so they
+// share one action enum instead of two tools whose schemas overlap.
+type reportManageParams struct {
+	reportBlockMutationParams
+	CustomCSS string `json:"custom_css"`
+	BodyClass string `json:"body_class"`
 }
 
 type ManageReportBlocksTool struct {
@@ -39,75 +41,28 @@ type FinalizeReportTool struct {
 	Subgoals    SubgoalChecker
 }
 
-func (t *ConfigureReportTool) Name() string { return "report_configure_layout" }
-func (t *ConfigureReportTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "action", RuntimeEnabled: true, EmitsReportPreview: true}
-}
-func (t *ConfigureReportTool) Description() string {
-	return "Read and modify report layout configuration. Supports updating or resetting CSS and body class; modifies report layout state but does not directly modify blocks or charts. Returns updated layout facts and delivery_state."
-}
-func (t *ConfigureReportTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{
-		"type": "object",
-		"additionalProperties": false,
-		"properties": {
-			"action": {"type": "string", "enum": ["merge", "reset"], "description": "Exact layout mutation to perform."},
-			"custom_css": {"type": "string", "description": "Custom CSS appended to the page."},
-			"body_class": {"type": "string", "description": "Class appended to the body element."}
-		},
-		"required": ["action"]
-	}`)
-}
-
-func (t *ConfigureReportTool) Execute(args json.RawMessage) (string, error) {
-	if t.ReportState == nil {
-		return "", fmt.Errorf("report state is not initialized")
-	}
-	if t.EditState != nil && !t.EditState.LayoutMutationAllowed() {
-		return reportEditScopeFailure("report_configure_layout", "layout", "report_layout", "layout", "report layout is outside current partial edit scope", nil, t.EditState), nil
-	}
-	var params reportLayoutParams
-	if err := decodeToolArgs(args, &params); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
-	}
-
-	t.ReportState.Lock()
-	result, err := applyReportLayoutMutation(t.ReportState, params)
-	if err != nil {
-		t.ReportState.Unlock()
-		return "", err
-	}
-
-	success := reportDraftSuccess("report_configure_layout", t.ReportState, map[string]interface{}{
-		"action":         result.Action,
-		"has_custom_css": result.HasCustomCSS,
-		"body_class":     result.BodyClass,
-		"ui_summary":     result.UISummary,
-	})
-	t.ReportState.Unlock()
-	return success, nil
-}
-
 func (t *ManageReportBlocksTool) Name() string { return "report_manage_blocks" }
 func (t *ManageReportBlocksTool) Capability() ToolCapability {
 	return ToolCapability{Mode: "action", RuntimeEnabled: true, EmitsReportPreview: true}
 }
 func (t *ManageReportBlocksTool) Description() string {
-	return "Apply an explicit append, upsert, remove, or move mutation to one report block. action and block_id are always required; append/upsert also require block_kind. Markdown/html content may contain `{{chart:chart_id}}` references, while chart blocks use chart_id. The runtime does not choose a block kind, generate an ID, retain omitted citations, or infer an operation. Returns block_id, block_count, and delivery_state facts. Partial edit scope limits which blocks may change."
+	return "Apply an explicit mutation to report content or layout. append/upsert/remove/move target one block: block_id is required for block actions, and append/upsert also require block_kind. Markdown/html content may contain `{{chart:chart_id}}`; chart blocks use chart_id. configure_layout sets custom_css and/or body_class; reset_layout clears the layout. Layout actions touch no blocks or charts. The runtime does not choose a block kind, generate an ID, retain omitted citations, or infer an operation. Returns changed block or layout facts, block_count, and delivery_state. Partial edit scope limits what may change."
 }
 func (t *ManageReportBlocksTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"additionalProperties": false,
 		"properties": {
-			"action": {"type": "string", "enum": ["append", "upsert", "remove", "move"], "description": "Exact mutation to perform."},
-			"block_id": {"type": "string", "description": "Caller-provided stable block ID."},
-			"block_kind": {"type": "string", "enum": ["markdown", "html", "chart"], "description": "Block type."},
+			"action": {"type": "string", "enum": ["append", "upsert", "remove", "move", "configure_layout", "reset_layout"], "description": "Exact mutation to perform."},
+			"block_id": {"type": "string", "description": "Caller-provided stable block ID. Required for block actions: append, upsert, remove, move."},
+			"block_kind": {"type": "string", "enum": ["markdown", "html", "chart"], "description": "Block type, required for append and upsert."},
 			"title": {"type": "string", "description": "Block title."},
 			"content": {"type": "string", "description": "Block content. Markdown/HTML blocks support {{chart:chart_id}} for inline charts; chart blocks use this as caption below the chart."},
 			"chart_id": {"type": "string", "description": "Chart ID referenced by a chart block."},
 			"before_block_id": {"type": "string", "description": "Insert before this block ID."},
 			"after_block_id": {"type": "string", "description": "Insert after this block ID."},
+			"custom_css": {"type": "string", "description": "For configure_layout: custom CSS appended to the page."},
+			"body_class": {"type": "string", "description": "For configure_layout: class appended to the body element."},
 			"sources": {
 				"type": "array",
 				"description": "Structured citations resolving to an existing analysis result, artifact, or chart ledger ID.",
@@ -125,7 +80,7 @@ func (t *ManageReportBlocksTool) Parameters() json.RawMessage {
 				}
 			}
 		},
-		"required": ["action", "block_id"]
+		"required": ["action"]
 	}`)
 }
 
@@ -133,13 +88,25 @@ func (t *ManageReportBlocksTool) Execute(args json.RawMessage) (string, error) {
 	if t.ReportState == nil {
 		return "", fmt.Errorf("report state is not initialized")
 	}
-	var params reportBlockMutationParams
+	var params reportManageParams
 	if err := decodeToolArgs(args, &params); err != nil {
 		return "", fmt.Errorf("failed to parse parameters: %w", err)
 	}
 
+	switch params.Action {
+	case "configure_layout", "reset_layout":
+		return t.executeLayoutMutation(params)
+	case "append", "upsert", "remove", "move":
+		// block_id is a conditional requirement the provider-neutral schema
+		// cannot express (the enum also carries layout actions), so the tool
+		// enforces it here instead of relying on the provider.
+		if strings.TrimSpace(params.BlockID) == "" {
+			return "", fmt.Errorf("block_id is required for action %s", params.Action)
+		}
+	}
+
 	t.ReportState.Lock()
-	result, err := applyReportBlockMutation(t.ReportState, t.EditState, params)
+	result, err := applyReportBlockMutation(t.ReportState, t.EditState, params.reportBlockMutationParams)
 	if err != nil {
 		t.ReportState.Unlock()
 		var scopeErr reportBlockScopeError
@@ -157,6 +124,37 @@ func (t *ManageReportBlocksTool) Execute(args json.RawMessage) (string, error) {
 		"block_kind":  result.BlockKind,
 		"block_count": result.BlockCount,
 		"ui_summary":  result.UISummary,
+	})
+	t.ReportState.Unlock()
+	return success, nil
+}
+
+// executeLayoutMutation applies the configure_layout/reset_layout actions. The
+// layout lives on the same report state as blocks, so it shares the tool's edit
+// scope guard: a partial block/selection/chart scope may not rewrite layout.
+func (t *ManageReportBlocksTool) executeLayoutMutation(params reportManageParams) (string, error) {
+	if t.EditState != nil && !t.EditState.LayoutMutationAllowed() {
+		return reportEditScopeFailure("report_manage_blocks", "layout", "report_layout", "layout", "report layout is outside current partial edit scope", nil, t.EditState), nil
+	}
+	layoutAction := "merge"
+	if params.Action == "reset_layout" {
+		layoutAction = "reset"
+	}
+	t.ReportState.Lock()
+	result, err := applyReportLayoutMutation(t.ReportState, reportLayoutParams{
+		Action:    layoutAction,
+		CustomCSS: params.CustomCSS,
+		BodyClass: params.BodyClass,
+	})
+	if err != nil {
+		t.ReportState.Unlock()
+		return "", err
+	}
+	success := reportDraftSuccess("report_manage_blocks", t.ReportState, map[string]interface{}{
+		"action":         params.Action,
+		"has_custom_css": result.HasCustomCSS,
+		"body_class":     result.BodyClass,
+		"ui_summary":     result.UISummary,
 	})
 	t.ReportState.Unlock()
 	return success, nil

@@ -4,10 +4,13 @@ task_length: medium
 prompt: 请分析这份商品主数据，覆盖三级类目结构、价格带分布、库存与补货风险。
 files:
   - product_master_hierarchy.csv
+answers:
+  - 价格带按实际价格分布划分（低价/中价/高价区间）并写明规则；三级类目汇总时父级不重复计数。
 acceptance:
-  terminal_types: [run_completed]
+  terminal_types: [run_completed, user_request_input]
   report_finalized: true
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 层级汇总不重复计数，上下级口径一致。
   - 价格带划分规则被明确说明。

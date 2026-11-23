@@ -6,9 +6,11 @@ import (
 	"fmt"
 	htmlstd "html"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/yuin/goldmark"
@@ -970,25 +972,113 @@ func sanitizeBodyClass(value string) string {
 	return strings.Join(safe, " ")
 }
 
+var (
+	cssCommentRe       = regexp.MustCompile(`(?s)/\*.*?(?:\*/|$)`)
+	cssImportRuleRe    = regexp.MustCompile(`(?i)@import[^;]*(?:;|$)`)
+	cssURLCallRe       = regexp.MustCompile(`(?i)url\s*\([^)]*\)`)
+	cssURLPrefixRe     = regexp.MustCompile(`(?i)url\s*\(`)
+	cssStripRe         = regexp.MustCompile(`(?i)(@\s*import|expression\s*\([^;{}]*|behavior\s*:|(javascript|vbscript|data)\s*:)`)
+	cssCloseStyleTagRe = regexp.MustCompile(`(?i)<\s*/\s*style`)
+)
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func hexVal(b byte) rune {
+	switch {
+	case b >= '0' && b <= '9':
+		return rune(b - '0')
+	case b >= 'a' && b <= 'f':
+		return rune(b-'a') + 10
+	default:
+		return rune(b-'A') + 10
+	}
+}
+
+// decodeCSSEscapes resolves CSS backslash and hex escapes (\75rl(, \3c/style,
+// etc.) so obfuscated keywords and tag breakouts are exposed before filtering.
+func decodeCSSEscapes(value string) string {
+	if !strings.ContainsRune(value, '\\') {
+		return value
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] != '\\' || i+1 >= len(value) {
+			out.WriteByte(value[i])
+			continue
+		}
+		next := value[i+1]
+		if isHexDigit(next) {
+			j := i + 1
+			var cp rune
+			for k := 0; k < 6 && j < len(value) && isHexDigit(value[j]); k++ {
+				cp = cp*16 + hexVal(value[j])
+				j++
+			}
+			// CSS consumes a single optional whitespace char after a hex escape.
+			if j < len(value) {
+				if value[j] == '\r' && j+1 < len(value) && value[j+1] == '\n' {
+					j += 2
+				} else if value[j] == ' ' || value[j] == '\t' || value[j] == '\n' || value[j] == '\r' || value[j] == '\f' {
+					j++
+				}
+			}
+			if cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+				cp = '\uFFFD'
+			}
+			out.WriteRune(cp)
+			i = j - 1
+			continue
+		}
+		if next == '\r' || next == '\n' || next == '\f' {
+			if next == '\r' && i+2 < len(value) && value[i+2] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[i+1:])
+		out.WriteRune(r)
+		i += size
+	}
+	return out.String()
+}
+
 func sanitizeCSS(value string) string {
 	css := strings.TrimSpace(value)
 	if css == "" {
 		return ""
 	}
-	// Scheme keywords and CSS code-execution vectors are stripped with a
-	// case-insensitive regex so mixed-case variants (JaVaScRiPt:, expr/*x*/ession)
-	// cannot slip past exact-case replacements.
-	replacer := strings.NewReplacer(
-		"</style", "",
-		"</Style", "",
-		"</STYLE", "",
-	)
-	css = replacer.Replace(css)
-	css = cssStripRe.ReplaceAllString(css, "")
-	return css
+	// Strip comments and decode escapes before filtering so obfuscations such as
+	// u/*x*/rl(...) or \75rl(...) cannot bypass the keyword/url checks.
+	css = cssCommentRe.ReplaceAllString(css, "")
+	css = decodeCSSEscapes(css)
+	for {
+		next := cssImportRuleRe.ReplaceAllString(css, "")
+		next = cssURLCallRe.ReplaceAllString(next, "")
+		next = cssURLPrefixRe.ReplaceAllString(next, "")
+		next = cssStripRe.ReplaceAllString(next, "")
+		if next == css {
+			break
+		}
+		css = next
+	}
+	// After all CSS text edits, strip <\s*/\s*style case-insensitively until a
+	// fixpoint; if any breakout tag was present or formed, reject the style
+	// content outright so trailing HTML payloads cannot linger.
+	hadCloseStyle := false
+	for cssCloseStyleTagRe.MatchString(css) {
+		hadCloseStyle = true
+		css = cssCloseStyleTagRe.ReplaceAllString(css, "")
+	}
+	if hadCloseStyle {
+		return ""
+	}
+	return strings.TrimSpace(css)
 }
-
-var cssStripRe = regexp.MustCompile(`(?i)(@[\s]*import|expression[\s]*\(|behavior[\s]*\s*:|(javascript|vbscript|data)\s*:)`)
 
 func safeJSONForInlineScript(raw json.RawMessage) string {
 	option := strings.TrimSpace(string(raw))
@@ -1088,8 +1178,9 @@ func sanitizeHTMLAttrs(tag string, attrs []htmlnode.Attribute) []htmlnode.Attrib
 		}
 		switch key {
 		case "class":
+			// Colons are treated as class separators (e.g. Tailwind-style
+			// md:flex), then each resulting token is validated individually.
 			className := sanitizeBodyClass(strings.ReplaceAll(value, ":", " "))
-			className = strings.ReplaceAll(className, " ", "-")
 			if className == "" {
 				continue
 			}
@@ -1113,17 +1204,28 @@ func sanitizeHTMLAttrs(tag string, attrs []htmlnode.Attribute) []htmlnode.Attrib
 	return safe
 }
 
+var safeDataImageRe = regexp.MustCompile(`(?i)^data:image/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$`)
+
 func sanitizeURL(value string) (string, bool) {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", false
 	}
 	// Protocol-relative URLs (//host) and backslash variants (/\host) point at
-	// external origins; reject them alongside scheme-less relative paths that
-	// contain a backslash before the leading-slash allowlist.
-	if strings.HasPrefix(value, "//") || strings.HasPrefix(value, `/\`) {
+	// external origins; reject them alongside any URL containing backslashes.
+	if strings.HasPrefix(value, "//") || strings.Contains(value, "\\") {
 		return "", false
 	}
-	if strings.HasPrefix(value, "#") || strings.HasPrefix(value, "/") {
+	if strings.HasPrefix(value, "#") {
+		return value, true
+	}
+	if strings.HasPrefix(value, "/") {
+		if !isAllowedLocalAppPath(value) {
+			return "", false
+		}
+		return value, true
+	}
+	if safeDataImageRe.MatchString(value) {
 		return value, true
 	}
 	parsed, err := url.Parse(value)
@@ -1135,6 +1237,36 @@ func sanitizeURL(value string) (string, bool) {
 		return value, true
 	default:
 		return "", false
+	}
+}
+
+// isAllowedLocalAppPath restricts local relative URLs to static frontend assets,
+// runtime loader scripts (/oda-*.js), and the file download endpoint (/api/files/).
+func isAllowedLocalAppPath(raw string) bool {
+	value := strings.TrimSpace(raw)
+	if value == "" || strings.Contains(value, "\\") {
+		return false
+	}
+	if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
+		return false
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil {
+		return false
+	}
+	if strings.Contains(parsed.Path, "..") {
+		return false
+	}
+	clean := path.Clean(parsed.Path)
+	switch {
+	case strings.HasPrefix(clean, "/assets/") && len(clean) > len("/assets/"):
+		return true
+	case strings.HasPrefix(clean, "/api/files/") && len(clean) > len("/api/files/"):
+		return true
+	case strings.HasPrefix(clean, "/oda-") && strings.HasSuffix(clean, ".js") && len(clean) > len("/oda-.js") && !strings.Contains(clean[1:], "/"):
+		return true
+	default:
+		return false
 	}
 }
 

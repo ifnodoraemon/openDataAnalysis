@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -24,10 +25,13 @@ const (
 
 // SchemaInfo 表 Schema 信息
 type SchemaInfo struct {
-	TableName string       `json:"tableName"`
-	RowCount  int          `json:"rowCount"`
-	Columns   []ColumnInfo `json:"columns"`
-	Sampling  SamplingInfo `json:"sampling"`
+	TableName     string       `json:"tableName"`
+	RowCount      int          `json:"rowCount"`
+	Columns       []ColumnInfo `json:"columns"`
+	PrimaryKeys   []string     `json:"primaryKeys,omitempty"`
+	IndexedCols   []string     `json:"indexedColumns,omitempty"`
+	PartitionKeys []string     `json:"partitionKeys,omitempty"`
+	Sampling      SamplingInfo `json:"sampling"`
 }
 
 type SamplingInfo struct {
@@ -338,13 +342,16 @@ func normalizeReadOnlyQuery(query string) (string, error) {
 		return "", fmt.Errorf("SQL must not contain leading or trailing whitespace")
 	}
 
-	if hasMultipleStatements(query) {
-		return "", fmt.Errorf("only single SQL statement allowed")
+	tokens, err := tokenizeSQL(query, "")
+	if err != nil {
+		return "", err
 	}
-
-	inspection := stripSQLStringsAndComments(query)
-	fields := strings.Fields(strings.ToUpper(strings.TrimSpace(inspection)))
-	if len(fields) == 0 || (fields[0] != "SELECT" && fields[0] != "WITH") {
+	for _, tok := range tokens {
+		if tok.kind == tokSemicolon {
+			return "", fmt.Errorf("only single SQL statement allowed")
+		}
+	}
+	if len(tokens) == 0 || tokens[0].kind != tokWord || (!tokens[0].isKeyword("SELECT") && !tokens[0].isKeyword("WITH")) {
 		return "", fmt.Errorf("only read-only SELECT / WITH queries allowed")
 	}
 
@@ -357,184 +364,816 @@ func NormalizeReadOnlyQuery(query string) (string, error) {
 	return normalizeReadOnlyQuery(query)
 }
 
-func hasMultipleStatements(query string) bool {
-	inSingleQuote := false
-	inDoubleQuote := false
-	inLineComment := false
-	inBlockComment := false
-
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-
-		if inLineComment {
-			if ch == '\n' {
-				inLineComment = false
-			}
-			continue
-		}
-		if inBlockComment {
-			if ch == '*' && i+1 < len(query) && query[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-		if inSingleQuote {
-			if ch == '\'' {
-				if i+1 < len(query) && query[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingleQuote = false
-			}
-			continue
-		}
-		if inDoubleQuote {
-			if ch == '"' {
-				if i+1 < len(query) && query[i+1] == '"' {
-					i++
-					continue
-				}
-				inDoubleQuote = false
-			}
-			continue
-		}
-
-		if ch == '-' && i+1 < len(query) && query[i+1] == '-' {
-			inLineComment = true
-			i++
-			continue
-		}
-		if ch == '/' && i+1 < len(query) && query[i+1] == '*' {
-			inBlockComment = true
-			i++
-			continue
-		}
-		if ch == '\'' {
-			inSingleQuote = true
-			continue
-		}
-		if ch == '"' {
-			inDoubleQuote = true
-			continue
-		}
-		if ch == ';' {
-			return true
-		}
-	}
-
-	return false
+// QueryTableRef represents a parsed table or table-valued reference extracted
+// from a SQL query (e.g. ["orders"], ["public", "orders"]).
+type QueryTableRef struct {
+	Parts []string
 }
 
-func stripSQLStringsAndComments(query string) string {
-	var b strings.Builder
-	inSingleQuote := false
-	inDoubleQuote := false
-	inLineComment := false
-	inBlockComment := false
+func (r QueryTableRef) String() string {
+	return strings.Join(r.Parts, ".")
+}
 
-	for i := 0; i < len(query); i++ {
+type sqlTokenKind int
+
+const (
+	tokWord sqlTokenKind = iota
+	tokQuotedIdent
+	tokString
+	tokNumber
+	tokLParen
+	tokRParen
+	tokComma
+	tokDot
+	tokSemicolon
+	tokOther
+)
+
+type sqlToken struct {
+	kind  sqlTokenKind
+	val   string
+	upper string
+}
+
+func (t sqlToken) isKeyword(kw string) bool {
+	return t.kind == tokWord && t.upper == kw
+}
+
+func (t sqlToken) isIdent() bool {
+	return t.kind == tokWord || t.kind == tokQuotedIdent
+}
+
+func tokenizeSQL(query, dialect string) ([]sqlToken, error) {
+	tokens := make([]sqlToken, 0, 32)
+	isMySQL := strings.EqualFold(dialect, "mysql")
+	isClickHouse := strings.EqualFold(dialect, "clickhouse")
+	isPostgres := strings.EqualFold(dialect, "postgres") || strings.EqualFold(dialect, "postgresql")
+
+	for i := 0; i < len(query); {
 		ch := query[i]
 
-		if inLineComment {
-			if ch == '\n' {
-				inLineComment = false
-				b.WriteByte(' ')
-			}
-			continue
-		}
-		if inBlockComment {
-			if ch == '*' && i+1 < len(query) && query[i+1] == '/' {
-				inBlockComment = false
-				i++
-				b.WriteByte(' ')
-			}
-			continue
-		}
-		if inSingleQuote {
-			if ch == '\'' {
-				if i+1 < len(query) && query[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingleQuote = false
-				b.WriteByte(' ')
-			}
-			continue
-		}
-		if inDoubleQuote {
-			if ch == '"' {
-				if i+1 < len(query) && query[i+1] == '"' {
-					i++
-					continue
-				}
-				inDoubleQuote = false
-				b.WriteByte(' ')
-			}
-			continue
-		}
-
-		if ch == '-' && i+1 < len(query) && query[i+1] == '-' {
-			inLineComment = true
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
 			i++
 			continue
 		}
+
+		// Line comments: -- (all dialects) and # (MySQL)
+		if (ch == '-' && i+1 < len(query) && query[i+1] == '-') || (isMySQL && ch == '#') {
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			continue
+		}
+
+		// Block comments /* ... */
 		if ch == '/' && i+1 < len(query) && query[i+1] == '*' {
-			inBlockComment = true
+			if i+2 < len(query) && query[i+2] == '!' {
+				return nil, fmt.Errorf("conditional SQL comments are not allowed")
+			}
+			end, err := skipBlockComment(query, i, isPostgres)
+			if err != nil {
+				return nil, err
+			}
+			i = end
+			continue
+		}
+
+		// PostgreSQL dollar-quoted strings: $tag$...$tag$
+		if ch == '$' && !isMySQL {
+			if tag, tagEnd, ok := parseDollarQuoteTag(query, i); ok {
+				closeIdx := strings.Index(query[tagEnd:], tag)
+				if closeIdx < 0 {
+					return nil, fmt.Errorf("unterminated dollar-quoted string")
+				}
+				tokens = append(tokens, sqlToken{kind: tokString})
+				i = tagEnd + closeIdx + len(tag)
+				continue
+			}
+		}
+
+		// PostgreSQL escape string literal: E'...' or e'...'
+		if (ch == 'E' || ch == 'e') && i+1 < len(query) && query[i+1] == '\'' && !isMySQL && !isIdentStartBoundary(query, i) {
+			end, err := skipSingleQuotedString(query, i+1, true)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: tokString})
+			i = end
+			continue
+		}
+
+		// Single-quoted string literal
+		if ch == '\'' {
+			end, err := skipSingleQuotedString(query, i, isMySQL || isClickHouse)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: tokString})
+			i = end
+			continue
+		}
+
+		// Double-quoted identifier
+		if ch == '"' {
+			ident, end, err := readQuotedIdentifier(query, i, '"', isMySQL)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: tokQuotedIdent, val: ident})
+			i = end
+			continue
+		}
+
+		// Backtick-quoted identifier
+		if ch == '`' {
+			ident, end, err := readQuotedIdentifier(query, i, '`', false)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: tokQuotedIdent, val: ident})
+			i = end
+			continue
+		}
+
+		switch ch {
+		case '(':
+			tokens = append(tokens, sqlToken{kind: tokLParen, val: "("})
+			i++
+			continue
+		case ')':
+			tokens = append(tokens, sqlToken{kind: tokRParen, val: ")"})
+			i++
+			continue
+		case ',':
+			tokens = append(tokens, sqlToken{kind: tokComma, val: ","})
+			i++
+			continue
+		case '.':
+			tokens = append(tokens, sqlToken{kind: tokDot, val: "."})
+			i++
+			continue
+		case ';':
+			tokens = append(tokens, sqlToken{kind: tokSemicolon, val: ";"})
+			i++
+			continue
+		}
+
+		// Numbers
+		if ch >= '0' && ch <= '9' {
+			start := i
+			for i < len(query) && (isASCIIDigit(query[i]) || query[i] == '.' || query[i] == 'e' || query[i] == 'E' || query[i] == 'x' || query[i] == 'X' || (query[i] >= 'a' && query[i] <= 'f') || (query[i] >= 'A' && query[i] <= 'F')) {
+				i++
+			}
+			tokens = append(tokens, sqlToken{kind: tokNumber, val: query[start:i]})
+			continue
+		}
+
+		// Unquoted identifier or keyword
+		r, size := utf8.DecodeRuneInString(query[i:])
+		if r == '_' || unicode.IsLetter(r) {
+			start := i
+			i += size
+			for i < len(query) {
+				nr, nsize := utf8.DecodeRuneInString(query[i:])
+				if nr == '_' || nr == '$' || unicode.IsLetter(nr) || unicode.IsDigit(nr) {
+					i += nsize
+					continue
+				}
+				break
+			}
+			word := query[start:i]
+			tokens = append(tokens, sqlToken{kind: tokWord, val: word, upper: strings.ToUpper(word)})
+			continue
+		}
+
+		// Other single-byte operator/symbol
+		tokens = append(tokens, sqlToken{kind: tokOther, val: query[i : i+size]})
+		i += size
+	}
+
+	return tokens, nil
+}
+
+func isASCIIDigit(ch byte) bool {
+	return ch >= '0' && ch <= '9'
+}
+
+func isIdentStartBoundary(query string, idx int) bool {
+	if idx <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(query[:idx])
+	return r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func skipBlockComment(query string, start int, allowNested bool) (int, error) {
+	depth := 1
+	i := start + 2
+	for i < len(query) {
+		if allowNested && query[i] == '/' && i+1 < len(query) && query[i+1] == '*' {
+			if i+2 < len(query) && query[i+2] == '!' {
+				return 0, fmt.Errorf("conditional SQL comments are not allowed")
+			}
+			depth++
+			i += 2
+			continue
+		}
+		if query[i] == '*' && i+1 < len(query) && query[i+1] == '/' {
+			depth--
+			i += 2
+			if depth == 0 {
+				return i, nil
+			}
+			continue
+		}
+		i++
+	}
+	return 0, fmt.Errorf("unterminated block comment")
+}
+
+func parseDollarQuoteTag(query string, start int) (string, int, bool) {
+	i := start + 1
+	if i < len(query) && query[i] == '$' {
+		return "$$", i + 1, true
+	}
+	if i >= len(query) {
+		return "", 0, false
+	}
+	first := query[i]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+		return "", 0, false
+	}
+	i++
+	for i < len(query) {
+		ch := query[i]
+		if ch == '$' {
+			return query[start : i+1], i + 1, true
+		}
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || isASCIIDigit(ch) || ch == '_') {
+			return "", 0, false
+		}
+		i++
+	}
+	return "", 0, false
+}
+
+func skipSingleQuotedString(query string, start int, allowBackslash bool) (int, error) {
+	for i := start + 1; i < len(query); i++ {
+		ch := query[i]
+		if allowBackslash && ch == '\\' {
+			if i+1 >= len(query) {
+				return 0, fmt.Errorf("unterminated string literal")
+			}
 			i++
 			continue
 		}
 		if ch == '\'' {
-			inSingleQuote = true
-			b.WriteByte(' ')
-			continue
+			if i+1 < len(query) && query[i+1] == '\'' {
+				i++
+				continue
+			}
+			return i + 1, nil
 		}
-		if ch == '"' {
-			inDoubleQuote = true
-			b.WriteByte(' ')
-			continue
+	}
+	return 0, fmt.Errorf("unterminated string literal")
+}
+
+func readQuotedIdentifier(query string, start int, quote byte, rejectBackslashQuote bool) (string, int, error) {
+	var b strings.Builder
+	for i := start + 1; i < len(query); i++ {
+		ch := query[i]
+		if rejectBackslashQuote && ch == '\\' && i+1 < len(query) {
+			if query[i+1] == quote {
+				return "", 0, fmt.Errorf("ambiguous backslash escape inside double-quoted token")
+			}
+			if query[i+1] == '\\' {
+				b.WriteByte('\\')
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		if ch == quote {
+			if i+1 < len(query) && query[i+1] == quote {
+				b.WriteByte(quote)
+				i++
+				continue
+			}
+			return b.String(), i + 1, nil
 		}
 		b.WriteByte(ch)
 	}
-
-	return b.String()
+	return "", 0, fmt.Errorf("unterminated quoted identifier")
 }
 
-var (
-	queryTableRefPattern = regexp.MustCompile(`(?i)\b(?:FROM|JOIN)\s+((?:"[^"]+"|` + "`[^`]+`" + `|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"[^"]+"|` + "`[^`]+`" + `|[A-Za-z_][A-Za-z0-9_$]*))?)`)
-	queryCTEPattern      = regexp.MustCompile(`(?i)\b(?:WITH|,)\s*([A-Za-z_][A-Za-z0-9_$]*)\s+AS\s*\(`)
-)
-
-func unquoteSQLIdentifier(part string) string {
-	trimmed := strings.TrimSpace(part)
-	if len(trimmed) >= 2 {
-		if strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) {
-			return strings.ReplaceAll(trimmed[1:len(trimmed)-1], `""`, `"`)
-		}
-		if strings.HasPrefix(trimmed, "`") && strings.HasSuffix(trimmed, "`") {
-			return strings.ReplaceAll(trimmed[1:len(trimmed)-1], "``", "`")
-		}
-	}
-	return trimmed
-}
-
-// ExtractQueryTableRefs returns the table references mentioned after FROM or
-// JOIN in a read-only SELECT/WITH query, plus the CTE names defined in the
-// query itself (CTE names are not upstream objects). String literals and
-// comments are stripped first so their contents cannot spoof references.
+// ExtractQueryTableRefs returns the dotted upstream table references mentioned
+// in a read-only SELECT/WITH query while excluding CTE names defined within the
+// query. It strips comments and string literals before parsing.
 func ExtractQueryTableRefs(query string) []string {
-	inspection := stripSQLStringsAndComments(query)
-	refs := make([]string, 0, 4)
-	for _, match := range queryTableRefPattern.FindAllStringSubmatch(inspection, -1) {
-		parts := strings.Split(match[1], ".")
-		unquoted := make([]string, 0, len(parts))
-		for _, part := range parts {
-			unquoted = append(unquoted, unquoteSQLIdentifier(part))
-		}
-		refs = append(refs, strings.Join(unquoted, "."))
+	parsed, err := ExtractQueryTableRefsForDialect(query, "")
+	if err != nil {
+		return nil
 	}
-	for _, match := range queryCTEPattern.FindAllStringSubmatch(inspection, -1) {
-		refs = append(refs, unquoteSQLIdentifier(match[1]))
+	refs := make([]string, 0, len(parsed))
+	for _, ref := range parsed {
+		refs = append(refs, ref.String())
 	}
 	return refs
+}
+
+// ExtractQueryTableRefsForDialect tokenizes query according to dialect
+// ("postgres", "mysql", or "" for generic) and returns all referenced tables
+// and table-valued functions while excluding CTE names scoped to the query.
+func ExtractQueryTableRefsForDialect(query, dialect string) ([]QueryTableRef, error) {
+	tokens, err := tokenizeSQL(query, dialect)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]QueryTableRef, 0, 4)
+	if err := parseQueryTokens(tokens, map[string]struct{}{}, &refs); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func parseQueryTokens(tokens []sqlToken, cteNames map[string]struct{}, refs *[]QueryTableRef) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+	if isDisallowedStatementStart(tokens[0]) {
+		return fmt.Errorf("statement keyword %q is not allowed in read-only live queries", tokens[0].upper)
+	}
+
+	hasSelect := false
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+
+		if tok.isKeyword("WITH") && !hasSelect {
+			if next, handled, err := parseWithClause(tokens, i, cteNames, refs); err != nil {
+				return err
+			} else if handled {
+				i = next
+				continue
+			}
+		}
+
+		if tok.isKeyword("SELECT") {
+			hasSelect = true
+			i++
+			continue
+		}
+
+		if tok.kind == tokLParen {
+			endIdx, err := findMatchingParen(tokens, i)
+			if err != nil {
+				return err
+			}
+			if err := parseQueryTokens(tokens[i+1:endIdx], copyStringSet(cteNames), refs); err != nil {
+				return err
+			}
+			i = endIdx + 1
+			continue
+		}
+
+		if tok.isKeyword("FROM") && hasSelect {
+			i++
+			if err := parseFromClause(tokens, &i, cteNames, refs); err != nil {
+				return err
+			}
+			continue
+		}
+
+		i++
+	}
+	return nil
+}
+
+func isDisallowedStatementStart(tok sqlToken) bool {
+	if tok.kind != tokWord {
+		return false
+	}
+	switch tok.upper {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE",
+		"DROP", "ALTER", "CREATE", "TRUNCATE", "RENAME",
+		"COPY", "GRANT", "REVOKE", "CALL", "DO", "EXECUTE",
+		"PREPARE", "DEALLOCATE", "LOCK", "VACUUM":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseWithClause(tokens []sqlToken, start int, cteNames map[string]struct{}, refs *[]QueryTableRef) (int, bool, error) {
+	i := start + 1
+	if i < len(tokens) && tokens[i].isKeyword("RECURSIVE") {
+		i++
+	}
+	parsedAny := false
+	for i < len(tokens) {
+		if !tokens[i].isIdent() {
+			if !parsedAny {
+				return start, false, nil
+			}
+			return i, true, nil
+		}
+		cteName := strings.ToLower(tokens[i].val)
+		i++
+
+		// Optional column list: cte_name(c1, c2)
+		if i < len(tokens) && tokens[i].kind == tokLParen {
+			endCols, err := findMatchingParen(tokens, i)
+			if err != nil {
+				return 0, false, err
+			}
+			i = endCols + 1
+		}
+
+		if i >= len(tokens) || !tokens[i].isKeyword("AS") {
+			if !parsedAny {
+				return start, false, nil
+			}
+			return 0, false, fmt.Errorf("expected AS in CTE definition for %q", cteName)
+		}
+		i++
+
+		// Optional PostgreSQL 12+ [NOT] MATERIALIZED
+		if i < len(tokens) && tokens[i].isKeyword("NOT") && i+1 < len(tokens) && tokens[i+1].isKeyword("MATERIALIZED") {
+			i += 2
+		} else if i < len(tokens) && tokens[i].isKeyword("MATERIALIZED") {
+			i++
+		}
+
+		if i >= len(tokens) || tokens[i].kind != tokLParen {
+			if !parsedAny {
+				return start, false, nil
+			}
+			return 0, false, fmt.Errorf("expected parenthesized query in CTE definition for %q", cteName)
+		}
+		endBody, err := findMatchingParen(tokens, i)
+		if err != nil {
+			return 0, false, err
+		}
+		// Register CTE before parsing its body so recursive CTEs recognize self-references.
+		cteNames[cteName] = struct{}{}
+		parsedAny = true
+
+		if err := parseQueryTokens(tokens[i+1:endBody], copyStringSet(cteNames), refs); err != nil {
+			return 0, false, err
+		}
+		i = endBody + 1
+
+		if i < len(tokens) && tokens[i].kind == tokComma {
+			i++
+			continue
+		}
+		break
+	}
+	return i, parsedAny, nil
+}
+
+var safeAnalyticalTableFunctions = map[string]struct{}{
+	"unnest":                    {},
+	"generate_series":           {},
+	"generate_subscripts":       {},
+	"json_array_elements":       {},
+	"json_array_elements_text":  {},
+	"jsonb_array_elements":      {},
+	"jsonb_array_elements_text": {},
+	"json_each":                 {},
+	"json_each_text":            {},
+	"jsonb_each":                {},
+	"jsonb_each_text":           {},
+	"json_object_keys":          {},
+	"jsonb_object_keys":         {},
+	"json_to_record":            {},
+	"json_to_recordset":         {},
+	"jsonb_to_record":           {},
+	"jsonb_to_recordset":        {},
+	"json_populate_record":      {},
+	"json_populate_recordset":   {},
+	"jsonb_populate_record":     {},
+	"jsonb_populate_recordset":  {},
+	"json_tree":                 {},
+	"json_table":                {},
+	"xmltable":                  {},
+	"string_to_table":           {},
+	"regexp_split_to_table":     {},
+	"regexp_matches":            {},
+	"numbers":                   {},
+	"arrayjoin":                 {},
+}
+
+func isSafeAnalyticalTableFunction(parts []string) bool {
+	if len(parts) == 1 {
+		_, ok := safeAnalyticalTableFunctions[strings.ToLower(parts[0])]
+		return ok
+	}
+	if len(parts) == 2 && strings.EqualFold(parts[0], "pg_catalog") {
+		_, ok := safeAnalyticalTableFunctions[strings.ToLower(parts[1])]
+		return ok
+	}
+	return false
+}
+
+func parseFromClause(tokens []sqlToken, idx *int, cteNames map[string]struct{}, refs *[]QueryTableRef) error {
+	for *idx < len(tokens) {
+		tok := tokens[*idx]
+		if tok.kind == tokRParen || tok.kind == tokSemicolon || isFromTerminatorKeyword(tok) {
+			return nil
+		}
+
+		for *idx < len(tokens) && (tokens[*idx].isKeyword("LATERAL") || tokens[*idx].isKeyword("ONLY")) {
+			*idx++
+		}
+		if *idx >= len(tokens) {
+			return fmt.Errorf("unexpected end of FROM clause")
+		}
+
+		if tokens[*idx].kind == tokLParen {
+			endIdx, err := findMatchingParen(tokens, *idx)
+			if err != nil {
+				return err
+			}
+			inner := tokens[*idx+1 : endIdx]
+			if startsAsQueryOrParenSubquery(inner) {
+				if err := parseQueryTokens(inner, copyStringSet(cteNames), refs); err != nil {
+					return err
+				}
+			} else {
+				innerIdx := 0
+				if err := parseFromClause(inner, &innerIdx, copyStringSet(cteNames), refs); err != nil {
+					return err
+				}
+			}
+			*idx = endIdx + 1
+			if err := skipTableFactorSuffix(tokens, idx); err != nil {
+				return err
+			}
+		} else if tokens[*idx].isIdent() {
+			parts := []string{tokens[*idx].val}
+			*idx++
+			for *idx+1 < len(tokens) && tokens[*idx].kind == tokDot && tokens[*idx+1].isIdent() {
+				parts = append(parts, tokens[*idx+1].val)
+				*idx += 2
+			}
+			if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+				// Table-valued function in FROM clause: allow pure in-memory expansion
+				// helpers while still recording unknown/unsafe functions (e.g. pg_read_file,
+				// dblink) for allowlist rejection, and always scan inside arguments for nested queries.
+				if !isSafeAnalyticalTableFunction(parts) {
+					*refs = append(*refs, QueryTableRef{Parts: parts})
+				}
+				endArgs, err := findMatchingParen(tokens, *idx)
+				if err != nil {
+					return err
+				}
+				if err := parseQueryTokens(tokens[*idx+1:endArgs], copyStringSet(cteNames), refs); err != nil {
+					return err
+				}
+				*idx = endArgs + 1
+				if *idx+1 < len(tokens) && tokens[*idx].isKeyword("WITH") && tokens[*idx+1].isKeyword("ORDINALITY") {
+					*idx += 2
+				}
+			} else if len(parts) == 1 {
+				if _, isCTE := cteNames[strings.ToLower(parts[0])]; !isCTE {
+					*refs = append(*refs, QueryTableRef{Parts: parts})
+				}
+			} else {
+				*refs = append(*refs, QueryTableRef{Parts: parts})
+			}
+			if err := skipTableFactorSuffix(tokens, idx); err != nil {
+				return err
+			}
+		} else {
+			return fmt.Errorf("unexpected token %q in FROM clause", tokens[*idx].val)
+		}
+
+		// Handle ON / USING / comma / JOIN separators after this table factor.
+		for *idx < len(tokens) {
+			cur := tokens[*idx]
+			if cur.kind == tokComma {
+				*idx++
+				break
+			}
+			if cur.isKeyword("ON") {
+				*idx++
+				if err := skipJoinCondition(tokens, idx, cteNames, refs); err != nil {
+					return err
+				}
+				continue
+			}
+			if cur.isKeyword("USING") {
+				*idx++
+				if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+					endUsing, err := findMatchingParen(tokens, *idx)
+					if err != nil {
+						return err
+					}
+					*idx = endUsing + 1
+				}
+				continue
+			}
+			if isJoinKeyword(cur) {
+				for *idx < len(tokens) && isJoinKeyword(tokens[*idx]) {
+					*idx++
+				}
+				break
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func startsAsQueryOrParenSubquery(tokens []sqlToken) bool {
+	for _, tok := range tokens {
+		if tok.kind == tokLParen {
+			continue
+		}
+		return tok.isKeyword("SELECT") || tok.isKeyword("WITH") || tok.isKeyword("VALUES")
+	}
+	return false
+}
+
+func skipTableFactorSuffix(tokens []sqlToken, idx *int) error {
+	for *idx < len(tokens) {
+		tok := tokens[*idx]
+		if tok.isKeyword("TABLESAMPLE") {
+			*idx++
+			if *idx < len(tokens) && tokens[*idx].isIdent() {
+				*idx++
+			}
+			if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+				endIdx, err := findMatchingParen(tokens, *idx)
+				if err != nil {
+					return err
+				}
+				*idx = endIdx + 1
+			}
+			if *idx < len(tokens) && tokens[*idx].isKeyword("REPEATABLE") {
+				*idx++
+				if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+					endIdx, err := findMatchingParen(tokens, *idx)
+					if err != nil {
+						return err
+					}
+					*idx = endIdx + 1
+				}
+			}
+			continue
+		}
+		if (tok.isKeyword("USE") || tok.isKeyword("IGNORE") || tok.isKeyword("FORCE")) &&
+			*idx+1 < len(tokens) && (tokens[*idx+1].isKeyword("INDEX") || tokens[*idx+1].isKeyword("KEY")) {
+			*idx += 2
+			if *idx < len(tokens) && tokens[*idx].isKeyword("FOR") {
+				*idx++
+				if *idx < len(tokens) && (tokens[*idx].isKeyword("JOIN") || tokens[*idx].isKeyword("ORDER") || tokens[*idx].isKeyword("GROUP")) {
+					*idx++
+					if *idx < len(tokens) && tokens[*idx].isKeyword("BY") {
+						*idx++
+					}
+				}
+			}
+			if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+				endIdx, err := findMatchingParen(tokens, *idx)
+				if err != nil {
+					return err
+				}
+				*idx = endIdx + 1
+			}
+			continue
+		}
+		if tok.isKeyword("AS") {
+			*idx++
+			if *idx < len(tokens) && tokens[*idx].isIdent() {
+				*idx++
+				if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+					endIdx, err := findMatchingParen(tokens, *idx)
+					if err != nil {
+						return err
+					}
+					*idx = endIdx + 1
+				}
+			}
+			continue
+		}
+		if tok.isIdent() && !isJoinKeyword(tok) && !isFromTerminatorKeyword(tok) && !tok.isKeyword("ON") && !tok.isKeyword("USING") {
+			*idx++
+			if *idx < len(tokens) && tokens[*idx].kind == tokLParen {
+				endIdx, err := findMatchingParen(tokens, *idx)
+				if err != nil {
+					return err
+				}
+				*idx = endIdx + 1
+			}
+			continue
+		}
+		break
+	}
+	return nil
+}
+
+func skipJoinCondition(tokens []sqlToken, idx *int, cteNames map[string]struct{}, refs *[]QueryTableRef) error {
+	for *idx < len(tokens) {
+		tok := tokens[*idx]
+		if tok.kind == tokComma || tok.kind == tokRParen || tok.kind == tokSemicolon || isJoinKeyword(tok) || isFromTerminatorKeyword(tok) {
+			return nil
+		}
+		if tok.kind == tokLParen {
+			endIdx, err := findMatchingParen(tokens, *idx)
+			if err != nil {
+				return err
+			}
+			if err := parseQueryTokens(tokens[*idx+1:endIdx], copyStringSet(cteNames), refs); err != nil {
+				return err
+			}
+			*idx = endIdx + 1
+			continue
+		}
+		*idx++
+	}
+	return nil
+}
+
+func findMatchingParen(tokens []sqlToken, openIdx int) (int, error) {
+	depth := 0
+	for i := openIdx; i < len(tokens); i++ {
+		switch tokens[i].kind {
+		case tokLParen:
+			depth++
+		case tokRParen:
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("unbalanced parentheses in SQL query")
+}
+
+func isJoinKeyword(tok sqlToken) bool {
+	if tok.kind != tokWord {
+		return false
+	}
+	switch tok.upper {
+	case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFromTerminatorKeyword(tok sqlToken) bool {
+	if tok.kind != tokWord {
+		return false
+	}
+	switch tok.upper {
+	case "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "LIMIT",
+		"OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO",
+		"LOCK", "RETURNING", "SET":
+		return true
+	default:
+		return false
+	}
+}
+
+func copyStringSet(src map[string]struct{}) map[string]struct{} {
+	dst := make(map[string]struct{}, len(src))
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
+}
+
+// InspectReadOnlyQueryScanSafety checks whether a read-only SQL query includes
+// filtering (WHERE), an inner row bound (LIMIT/FETCH), or full-scan operations
+// (aggregations, GROUP BY, ORDER BY, DISTINCT, JOIN, set operations, or windows).
+func InspectReadOnlyQueryScanSafety(sqlText, dialect string) (hasWhere bool, hasInnerLimit bool, hasFullScanOp bool, err error) {
+	tokens, err := tokenizeSQL(sqlText, dialect)
+	if err != nil {
+		return false, false, false, err
+	}
+	for i, tok := range tokens {
+		if tok.isKeyword("WHERE") {
+			hasWhere = true
+		}
+		if tok.isKeyword("LIMIT") || tok.isKeyword("FETCH") {
+			hasInnerLimit = true
+		}
+		if tok.kind == tokWord {
+			switch tok.upper {
+			case "GROUP", "ORDER", "DISTINCT", "JOIN", "UNION", "INTERSECT", "EXCEPT", "HAVING", "WINDOW", "OVER":
+				hasFullScanOp = true
+			}
+		}
+		if tok.isIdent() && i+1 < len(tokens) && tokens[i+1].kind == tokLParen {
+			switch strings.ToLower(tok.val) {
+			case "count", "sum", "avg", "min", "max", "stddev", "variance",
+				"percentile_cont", "percentile_disc", "string_agg", "group_concat", "array_agg", "json_agg":
+				hasFullScanOp = true
+			}
+		}
+	}
+	return hasWhere, hasInnerLimit, hasFullScanOp, nil
 }

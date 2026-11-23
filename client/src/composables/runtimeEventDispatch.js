@@ -1,3 +1,12 @@
+export function resolveReportRunId(eventRunId, store) {
+  if (!eventRunId) return store.selectedRunId || store.activeRunId || "";
+  const eventRun = store.getRun(eventRunId);
+  if (eventRun?.parentRunId && store.selectedRunId === eventRun.parentRunId) {
+    return store.selectedRunId;
+  }
+  return eventRunId;
+}
+
 export function shouldApplyReportEvent(eventRunId, store) {
   if (!eventRunId) return true;
   if (!store.selectedRunId) return true;
@@ -68,15 +77,42 @@ export function appendRunPreview(event, store) {
   });
 }
 
-export function applyRuntimeState(runtimeState, store) {
+export function applyRuntimeState(runtimeState, store, runId = "") {
   store.setSubgoals(runtimeState?.subgoals || []);
   store.setMemoryEntries(runtimeState?.memory_entries || {});
-  store.updateReport(runtimeState?.report_html || "");
+  store.updateReport(
+    runtimeState?.report_html || "",
+    runId,
+    runtimeState?.report_snapshot ?? undefined,
+  );
   store.setReportEditState(runtimeState?.edit_state || null);
 }
 
+function extractJSONMessageText(content) {
+  if (typeof content !== "string" || !content.trim()) return null;
+  try {
+    const parsed = JSON.parse(content);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.message === "string"
+    ) {
+      return parsed.message;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function deserializeRunMessages(messages) {
-  return (messages || []).map((message) => {
+  // The answer is persisted exactly as the runtime consumed it (structured
+  // JSON), so rendering it needs the options of the question it answers.
+  let lastAskOptions = [];
+  const rendered = [];
+  for (const message of messages || []) {
+    if (!message || typeof message !== "object") continue;
     const item = {
       id: message.id,
       type: message.type,
@@ -89,19 +125,154 @@ export function deserializeRunMessages(messages) {
         ? new Date(message.createdAt).toLocaleTimeString()
         : "",
     };
-    if (message.type === "tool_call") {
-      item.arguments = message.content;
-    }
-    if (message.type === "tool_result") {
-      item.result = message.content;
-      try {
-        item.parsedResult = JSON.parse(message.content);
-      } catch {
-        item.parsedResult = null;
+
+    switch (message.type) {
+      case "user": {
+        const display = formatUserAnswerDisplay(message.content, lastAskOptions);
+        if (display) item.displayContent = display;
+        rendered.push(item);
+        break;
       }
+      case "assistant_status": {
+        if (!String(message.content || "").trim()) continue;
+        rendered.push(item);
+        break;
+      }
+      case "tool_call": {
+        item.arguments = message.content;
+        rendered.push(item);
+        break;
+      }
+      case "tool_result": {
+        item.result = message.content;
+        try {
+          item.parsedResult = JSON.parse(message.content);
+        } catch {
+          item.parsedResult = null;
+        }
+        rendered.push(item);
+        break;
+      }
+      case "user_request_input": {
+        const parsed = parseUserRequestInputContent(message.content);
+        Object.assign(item, parsed);
+        lastAskOptions = Array.isArray(parsed.options) ? parsed.options : [];
+        rendered.push(item);
+        break;
+      }
+      case "run_completed":
+      case "complete": {
+        if (!String(message.content || "").trim()) continue;
+        item.type = "complete";
+        item.content = message.content;
+        rendered.push(item);
+        break;
+      }
+      case "run_cancelled":
+      case "cancelled": {
+        item.type = "cancelled";
+        const extracted = extractJSONMessageText(message.content);
+        if (extracted !== null) {
+          item.content = extracted.trim() || "任务已取消";
+        } else {
+          item.content = String(message.content || "").trim() || "任务已取消";
+        }
+        rendered.push(item);
+        break;
+      }
+      case "error": {
+        const extracted = extractJSONMessageText(message.content);
+        if (extracted !== null) {
+          item.content = extracted;
+        }
+        rendered.push(item);
+        break;
+      }
+      default:
+        // Internal runtime events (report_update, report_final, state_*, llm_request_*, etc.)
+        // are persisted in run_messages for replay/state rebuild and must not render as chat cards.
+        break;
     }
-    return item;
-  });
+  }
+  return rendered;
+}
+
+// A structured answer (authorization decision, skipped question) is persisted
+// as the exact JSON the runtime consumes. Rendering that JSON in the user's own
+// bubble is noise, so known answer shapes get a readable label; anything else is
+// left untouched and rendered as-is.
+export function formatUserAnswerDisplay(content, options = []) {
+  if (typeof content !== "string" || !content.trim()) return null;
+  let payload = null;
+  try {
+    payload = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    return null;
+  if (payload.response_type === "skip") return "跳过此问题";
+  if (payload.response_type === "selection") {
+    const labelsById = new Map(
+      (Array.isArray(options) ? options : [])
+        .map((option) => [
+          String(option?.id || ""),
+          String(option?.label || ""),
+        ])
+        .filter(([id]) => id),
+    );
+    const ids = Array.isArray(payload.selected_option_ids)
+      ? payload.selected_option_ids
+      : [];
+    const labels = ids
+      .map((id) => labelsById.get(String(id)) || String(id))
+      .filter(Boolean);
+    const custom =
+      typeof payload.custom_response === "string"
+        ? payload.custom_response.trim()
+        : "";
+    const selected = labels.length ? `选择："${labels.join('"、"')}"` : "";
+    const display = [selected, custom].filter(Boolean).join("\n");
+    return display || null;
+  }
+  if (payload.response_type !== "authorization") return null;
+  const decision = payload.authorization_decision;
+  if (decision !== "approve" && decision !== "reject") return null;
+  const target = [payload.action, payload.resource_ref]
+    .map((part) => String(part || "").trim())
+    .filter(Boolean)
+    .join(" · ");
+  const label = decision === "approve" ? "已批准" : "已拒绝";
+  return target ? `${label}：${target}` : label;
+}
+
+// A persisted question stores the AskUserData payload as JSON in content, while
+// a live SSE event delivers it as structured fields. Restoring the fields here
+// keeps reloads equivalent to the live event: without it the option chips and
+// the authorization decision path disappear, and an authorization question can
+// no longer be answered because the exact JSON decision is not composed.
+function parseUserRequestInputContent(content) {
+  if (typeof content !== "string" || !content.trim()) return {};
+  let payload = null;
+  try {
+    payload = JSON.parse(content);
+  } catch {
+    return {};
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    return {};
+  return {
+    question: payload.question,
+    reason: payload.reason,
+    scope: payload.scope,
+    context_ref: payload.context_ref,
+    input_hint: payload.input_hint,
+    required: payload.required,
+    selection_mode: payload.selection_mode,
+    allow_custom: payload.allow_custom,
+    options: Array.isArray(payload.options) ? payload.options : [],
+    authorization: payload.authorization || null,
+  };
 }
 
 export function handleEvent(event, store) {
@@ -176,14 +347,21 @@ export function handleEvent(event, store) {
       break;
     }
     case "report_update":
-      if (shouldApplyReportEvent(event.runId, store)) {
-        store.updateReport(event.data.html);
+      if (event.runId || shouldApplyReportEvent(event.runId, store)) {
+        store.updateReport(
+          event.data.html,
+          resolveReportRunId(event.runId, store),
+          event.data?.report_snapshot,
+        );
       }
       break;
     case "report_final":
-      if (shouldApplyReportEvent(event.runId, store)) {
-        store.setSelectedRun(event.runId);
-        store.updateReport(event.data.html);
+      if (event.runId || shouldApplyReportEvent(event.runId, store)) {
+        store.updateReport(
+          event.data.html,
+          resolveReportRunId(event.runId, store),
+          event.data?.report_snapshot,
+        );
       }
       if (event.data.title && store.sessionId) {
         store.upsertSession({

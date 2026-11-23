@@ -28,11 +28,13 @@ type switchWorkspaceRequest struct {
 }
 
 var (
-	loginRateMu      sync.Mutex
-	loginAttempts    = make(map[string][]time.Time)
-	loginRateLimit   = 5
-	loginRateWindow  = 5 * time.Minute
-	loginCleanupStop = make(chan struct{})
+	loginRateMu         sync.Mutex
+	loginAttempts       = make(map[string][]time.Time)
+	loginRateLimit      = 5
+	loginRateWindow     = 5 * time.Minute
+	loginCleanupMu      sync.Mutex
+	loginCleanupStop    chan struct{}
+	loginCleanupRunning bool
 
 	authIPRatePerMinute  = 10
 	authIPRateBurst      = 10
@@ -44,7 +46,19 @@ func checkIPRateLimit(limiterMap *RateLimiterMap, r *http.Request) bool {
 	return limiterMap.getLimiter(getClientIP(r)).Allow()
 }
 
-func init() {
+// StartLoginCleanup explicitly starts the periodic cleanup worker for login rate
+// limiting rather than launching a goroutine on package init.
+func StartLoginCleanup() {
+	loginCleanupMu.Lock()
+	if loginCleanupRunning {
+		loginCleanupMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	loginCleanupStop = stopCh
+	loginCleanupRunning = true
+	loginCleanupMu.Unlock()
+
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -57,7 +71,7 @@ func init() {
 			select {
 			case <-ticker.C:
 				cleanupLoginAttempts()
-			case <-loginCleanupStop:
+			case <-stopCh:
 				return
 			}
 		}
@@ -65,7 +79,18 @@ func init() {
 }
 
 func StopLoginCleanup() {
-	close(loginCleanupStop)
+	loginCleanupMu.Lock()
+	if !loginCleanupRunning {
+		loginCleanupMu.Unlock()
+		return
+	}
+	stopCh := loginCleanupStop
+	loginCleanupStop = nil
+	loginCleanupRunning = false
+	loginCleanupMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
 }
 
 func cleanupLoginAttempts() {
@@ -354,8 +379,8 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 
-	if req.Email == "" || strings.TrimSpace(req.Password) == "" || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.WorkspaceName) == "" {
-		http.Error(w, "姓名、邮箱、密码和工作空间名称不能为空", http.StatusBadRequest)
+	if req.Email == "" || strings.TrimSpace(req.Password) == "" || strings.TrimSpace(req.Name) == "" {
+		http.Error(w, "姓名、邮箱和密码不能为空", http.StatusBadRequest)
 		return
 	}
 	if strings.TrimSpace(req.Name) != req.Name || strings.TrimSpace(req.WorkspaceName) != req.WorkspaceName {
@@ -388,6 +413,9 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	userID := "usr_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 	workspaceID := "ws_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 	workspaceName := req.WorkspaceName
+	if workspaceName == "" {
+		workspaceName = req.Name + "的工作区"
+	}
 
 	user := &domain.User{
 		ID:           userID,
@@ -398,12 +426,6 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-
-	if err := userRepo.Create(r.Context(), user); err != nil {
-		http.Error(w, "创建用户失败", http.StatusInternalServerError)
-		return
-	}
-
 	workspace := &domain.Workspace{
 		ID:          workspaceID,
 		Name:        workspaceName,
@@ -413,20 +435,35 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-
-	if err := workspaceRepo.CreateWorkspace(r.Context(), workspace); err != nil {
-		http.Error(w, "创建工作空间失败", http.StatusInternalServerError)
-		return
-	}
-
 	member := &domain.WorkspaceMember{
 		WorkspaceID: workspaceID,
 		UserID:      userID,
 		Role:        domain.WorkspaceRoleOwner,
 		CreatedAt:   now,
 	}
-	if err := workspaceRepo.AddMember(r.Context(), member); err != nil {
-		http.Error(w, "创建工作空间成员关系失败", http.StatusInternalServerError)
+
+	createAccount := func(uRepo repository.UserRepository, wRepo repository.WorkspaceRepository) error {
+		if err := uRepo.Create(r.Context(), user); err != nil {
+			return fmt.Errorf("创建用户失败: %w", err)
+		}
+		if err := wRepo.CreateWorkspace(r.Context(), workspace); err != nil {
+			return fmt.Errorf("创建工作空间失败: %w", err)
+		}
+		if err := wRepo.AddMember(r.Context(), member); err != nil {
+			return fmt.Errorf("创建工作空间成员关系失败: %w", err)
+		}
+		return nil
+	}
+
+	if txManager != nil {
+		err = txManager.WithTx(r.Context(), func(repos repository.TxRepositories) error {
+			return createAccount(repos.Users, repos.Workspaces)
+		})
+	} else {
+		err = createAccount(userRepo, workspaceRepo)
+	}
+	if err != nil {
+		writeHandlerError(w, http.StatusInternalServerError, "注册失败", err)
 		return
 	}
 

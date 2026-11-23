@@ -7,9 +7,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SourceSnapshotRepository struct{ db *sql.DB }
+type SourceSnapshotRepository struct{ db DBTX }
 
-func NewSourceSnapshotRepository(db *sql.DB) *SourceSnapshotRepository {
+func NewSourceSnapshotRepository(db DBTX) *SourceSnapshotRepository {
 	return &SourceSnapshotRepository{db: db}
 }
 

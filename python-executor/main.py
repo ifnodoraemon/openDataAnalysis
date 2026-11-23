@@ -70,6 +70,9 @@ MAX_CODE_SIZE = int(os.environ.get("MAX_CODE_SIZE", "65536"))
 MEMORY_LIMIT_MB = int(os.environ.get("MEMORY_LIMIT_MB", "512"))
 FILE_SIZE_LIMIT_MB = int(os.environ.get("FILE_SIZE_LIMIT_MB", "50"))
 PROCESS_LIMIT = int(os.environ.get("PROCESS_LIMIT", "64"))
+NOFILE_LIMIT = int(os.environ.get("NOFILE_LIMIT", "256"))
+CLEANUP_INTERVAL_SECONDS = int(os.environ.get("CLEANUP_INTERVAL_SECONDS", "3600"))
+CLEANUP_MAX_AGE_HOURS = int(os.environ.get("CLEANUP_MAX_AGE_HOURS", "24"))
 STDOUT_LIMIT = int(os.environ.get("STDOUT_LIMIT", "10000"))
 STDERR_LIMIT = int(os.environ.get("STDERR_LIMIT", "5000"))
 
@@ -79,6 +82,9 @@ for _name, _value in {
     "MAX_CODE_SIZE": MAX_CODE_SIZE,
     "MEMORY_LIMIT_MB": MEMORY_LIMIT_MB,
     "FILE_SIZE_LIMIT_MB": FILE_SIZE_LIMIT_MB,
+    "NOFILE_LIMIT": NOFILE_LIMIT,
+    "CLEANUP_INTERVAL_SECONDS": CLEANUP_INTERVAL_SECONDS,
+    "CLEANUP_MAX_AGE_HOURS": CLEANUP_MAX_AGE_HOURS,
     "STDOUT_LIMIT": STDOUT_LIMIT,
     "STDERR_LIMIT": STDERR_LIMIT,
 }.items():
@@ -212,6 +218,15 @@ def _verify_proxy_token(request: Request) -> None:
         raise HTTPException(403, "Forbidden: Missing or invalid proxy token")
 
 
+async def _periodic_cleanup_loop(interval_seconds: int, max_age_hours: int) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await asyncio.to_thread(_cleanup_old_files, max_age_hours)
+        except Exception as exc:
+            logger.warning("periodic executor cleanup failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(application):
     try:
@@ -219,8 +234,16 @@ async def lifespan(application):
     except RuntimeError as exc:
         logger.warning("multiprocessing start method was already initialized: %s", exc)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
-    _cleanup_old_files()
-    yield
+    _cleanup_old_files(CLEANUP_MAX_AGE_HOURS)
+    cleanup_task = asyncio.create_task(
+        _periodic_cleanup_loop(CLEANUP_INTERVAL_SECONDS, CLEANUP_MAX_AGE_HOURS)
+    )
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleanup_task
 
 
 app = FastAPI(title="Python Executor MCP", version="2.1.0", lifespan=lifespan)
@@ -290,7 +313,7 @@ def list_tools() -> dict:
 
 
 @app.post("/execute-tool")
-async def execute_tool(request: Request) -> dict:
+async def execute_tool(request: Request) -> ExecuteResponse:
     """MCP-compatible tool execution endpoint.
 
     Accepts a JSON body with `tool_name` and `args` fields,
@@ -299,14 +322,47 @@ async def execute_tool(request: Request) -> dict:
     """
     _verify_proxy_token(request)
 
+    if _concurrency_semaphore.locked():
+        raise HTTPException(429, "Too many concurrent executions. Please retry later.")
+
     body = ToolExecuteRequest.model_validate(await request.json())
+    if _concurrency_semaphore.locked():
+        raise HTTPException(429, "Too many concurrent executions. Please retry later.")
+
     req = body.args
     trace_id = request.headers.get("X-Request-ID", "-")
     async with _concurrency_semaphore:
         return await asyncio.get_event_loop().run_in_executor(None, _execute_sync, req, trace_id)
 
 
-def _apply_resource_limits() -> None:
+SAFE_CHILD_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "MPLCONFIGDIR",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "PYTHONPATH",
+})
+
+
+def _sanitize_child_env() -> None:
+    """Remove control-plane secrets (such as PROXY_TOKEN) from child process env."""
+    for key in list(os.environ.keys()):
+        if key not in SAFE_CHILD_ENV_KEYS:
+            os.environ.pop(key, None)
+
+
+def _apply_resource_limits(timeout_seconds: int = MAX_TIMEOUT) -> None:
     mem = MEMORY_LIMIT_MB * 1024 * 1024
     fsize = FILE_SIZE_LIMIT_MB * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
@@ -317,6 +373,18 @@ def _apply_resource_limits() -> None:
             nproc = min(nproc, hard)
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+
+    cpu_limit = max(1, timeout_seconds)
+    _, cpu_hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if cpu_hard != resource.RLIM_INFINITY:
+        cpu_limit = min(cpu_limit, cpu_hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+
+    nofile = NOFILE_LIMIT
+    _, nofile_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if nofile_hard != resource.RLIM_INFINITY:
+        nofile = min(nofile, nofile_hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
 
 
 def _current_user_task_count() -> int:
@@ -355,12 +423,18 @@ CRASH_RESULT: dict[str, Any] = {
 }
 
 
-def run_in_process(code: str, req_dir_path: str, q: multiprocessing.Queue) -> None:
+def run_in_process(
+    code: str,
+    req_dir_path: str,
+    q: multiprocessing.Queue,
+    timeout_seconds: int = MAX_TIMEOUT,
+) -> None:
     req_dir = Path(req_dir_path)
     os.chdir(req_dir)
+    _sanitize_child_env()
 
     try:
-        _apply_resource_limits()
+        _apply_resource_limits(timeout_seconds)
     except (ValueError, OSError) as exc:
         q.put({
             "success": False,
@@ -499,7 +573,9 @@ def _execute_sync(req: ExecuteRequest, trace_id: str) -> ExecuteResponse:
         (req_dir / input_file.filename).write_bytes(payload)
 
     q: multiprocessing.Queue = multiprocessing.Queue()
-    p = multiprocessing.Process(target=run_in_process, args=(req.code, str(req_dir), q))
+    p = multiprocessing.Process(
+        target=run_in_process, args=(req.code, str(req_dir), q, req.timeout)
+    )
     p.start()
 
     # Drain the result queue concurrently with p.join: the child's result
@@ -589,6 +665,8 @@ def _execute_sync(req: ExecuteRequest, trace_id: str) -> ExecuteResponse:
         truncated=truncated,
         execution_limits={
             "timeout_seconds": req.timeout,
+            "cpu_limit_seconds": req.timeout,
+            "nofile_limit": NOFILE_LIMIT,
             "memory_limit_mb": MEMORY_LIMIT_MB,
             "stdout_char_limit": STDOUT_LIMIT,
             "stderr_char_limit": STDERR_LIMIT,
@@ -617,11 +695,14 @@ def get_file(file_path: str, request: Request):
 def _cleanup_old_files(max_age_hours: int = 24) -> None:
     cutoff = time.time() - max_age_hours * 3600
     for f in WORK_DIR.rglob("*"):
-        if f.is_file() and f.stat().st_mtime < cutoff:
-            try:
+        try:
+            if f.is_symlink():
                 f.unlink()
-            except OSError as exc:
-                logger.error("failed to remove expired executor file %s: %s", f, exc)
+                continue
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError as exc:
+            logger.error("failed to remove expired executor file %s: %s", f, exc)
     directories = sorted(
         (path for path in WORK_DIR.rglob("*") if path.is_dir()),
         key=lambda path: len(path.parts),

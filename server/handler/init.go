@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/ifnodoraemon/openDataAnalysis/auth"
 	"github.com/ifnodoraemon/openDataAnalysis/config"
+	"github.com/ifnodoraemon/openDataAnalysis/data"
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 	"github.com/ifnodoraemon/openDataAnalysis/metadata"
 	"github.com/ifnodoraemon/openDataAnalysis/repository"
@@ -44,13 +46,20 @@ var (
 	semanticAssetRepo          repository.SemanticAssetRepository
 	auditEventRepo             repository.AuditEventRepository
 	revokedTokenRepo           repository.RevokedTokenRepository
+	txManager                  repository.TxManager
 	ShutdownEventPersistWorker func()
 )
 
-func Initialize() {
-	ensureProductionReadiness()
-	ensureSupportedBackends()
-	ensureRequiredConfig()
+func Initialize() error {
+	if err := ensureProductionReadiness(); err != nil {
+		return err
+	}
+	if err := ensureSupportedBackends(); err != nil {
+		return err
+	}
+	if err := ensureRequiredConfig(); err != nil {
+		return err
+	}
 	tokenManager = auth.NewTokenManager(config.Cfg.AuthSecret)
 	if config.Cfg.BootstrapDefaultIdentity {
 		defaultIdentity = auth.Identity{
@@ -62,33 +71,45 @@ func Initialize() {
 		defaultIdentity = auth.Identity{}
 	}
 
-	var fileRepo repository.FileRepository
+	var (
+		fileRepo repository.FileRepository
+		err      error
+	)
 
 	switch config.Cfg.MetadataStore {
 	case "postgres":
-		fileRepo = initPostgresBackend()
+		fileRepo, err = initPostgresBackend()
 	case "sqlite":
-		fileRepo = initSQLiteBackend()
+		fileRepo, err = initSQLiteBackend()
 	default:
-		panic("unsupported metadata store: " + config.Cfg.MetadataStore)
+		return fmt.Errorf("不支持的元数据库类型: %s", config.Cfg.MetadataStore)
+	}
+	if err != nil {
+		return err
 	}
 
 	tokenManager.SetRevocationStore(newRevocationStoreAdapter(revokedTokenRepo))
 	if err := tokenManager.LoadRevocations(context.Background()); err != nil {
-		panic("failed to load token revocations: " + err.Error())
+		return fmt.Errorf("加载令牌吊销记录失败: %w", err)
 	}
 
 	if config.Cfg.BootstrapDefaultIdentity {
 		if err := ensureBootstrapIdentity(context.Background()); err != nil {
-			panic(err)
+			return fmt.Errorf("初始化默认身份失败: %w", err)
 		}
 	}
 
+	objectStorage, err := configuredObjectStorage()
+	if err != nil {
+		return err
+	}
+
 	fileService = &service.FileService{
-		Storage:       configuredObjectStorage(),
+		Storage:       objectStorage,
 		FileRepo:      fileRepo,
 		ReportRepo:    reportRepo,
 		WorkspaceRepo: workspaceRepo,
+		TxManager:     txManager,
 		TempDir:       config.Cfg.TempDir,
 	}
 
@@ -102,9 +123,26 @@ func Initialize() {
 		semanticAssetRepo,
 		auditEventRepo,
 	)
+	sourceService.SetTxManager(txManager)
+	sourceService.SetFileProber(func(ctx context.Context, sessionID, workspaceID, fileID string) (*data.FileStructureProbe, error) {
+		tempPath, file, err := fileService.MaterializeToTemp(ctx, sessionID, workspaceID, fileID)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(tempPath)
+		probe, err := data.ProbeFileStructure(tempPath)
+		if err != nil {
+			return nil, err
+		}
+		if probe != nil && file != nil && probe.SizeBytes == 0 {
+			probe.SizeBytes = file.SizeBytes
+		}
+		return probe, nil
+	})
 	sourceConnectors = service.NewSourceConnectorRegistry()
 	sourceConnectors.Register(service.NewPostgresConnector(sourceService))
 	sourceConnectors.Register(service.NewMySQLConnector(sourceService))
+	sourceConnectors.Register(service.NewClickHouseConnector(sourceService))
 	sourceConnectors.Register(service.NewFileUploadConnector(sourceService, fileService))
 
 	// Datasource credentials use a dedicated secret when configured; otherwise
@@ -147,15 +185,18 @@ func Initialize() {
 		config.Cfg.TempCleanupOnStart,
 	)
 
+	StartLoginCleanup()
 	ShutdownEventPersistWorker = startEventPersistWorker()
+	return nil
 }
 
-func initSQLiteBackend() repository.FileRepository {
+func initSQLiteBackend() (repository.FileRepository, error) {
 	store, err := metadata.Open(config.Cfg.MetadataDBPath)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("打开 SQLite 元数据库失败: %w", err)
 	}
 	metadataStore = store
+	txManager = sqliterepo.NewTxManager(store.DB)
 
 	userRepo = sqliterepo.NewUserRepository(store.DB)
 	workspaceRepo = sqliterepo.NewWorkspaceRepository(store.DB)
@@ -173,21 +214,22 @@ func initSQLiteBackend() repository.FileRepository {
 	semanticAssetRepo = sqliterepo.NewSemanticAssetRepository(store.DB)
 	auditEventRepo = sqliterepo.NewAuditEventRepository(store.DB)
 	revokedTokenRepo = sqliterepo.NewRevokedTokenRepository(store.DB)
-	return fileRepo
+	return fileRepo, nil
 }
 
-func initPostgresBackend() repository.FileRepository {
+func initPostgresBackend() (repository.FileRepository, error) {
 	ctx := context.Background()
 	pgStore, err := metadata.OpenPostgres(ctx, config.Cfg.PostgresDSN)
 	if err != nil {
-		panic("failed to run postgres migrations: " + err.Error())
+		return nil, fmt.Errorf("执行 Postgres 迁移失败: %w", err)
 	}
 	metadataStore = &metadata.Store{DB: pgStore.DB, Dialect: metadata.DialectPostgres}
 
 	pool, err := pgrepo.NewPool(ctx, config.Cfg.PostgresDSN)
 	if err != nil {
-		panic("failed to connect to postgres pool: " + err.Error())
+		return nil, fmt.Errorf("连接 Postgres 连接池失败: %w", err)
 	}
+	txManager = pgrepo.NewTxManager(pool)
 
 	userRepo = pgrepo.NewUserRepository(pool)
 	workspaceRepo = pgrepo.NewWorkspaceRepository(pool)
@@ -206,7 +248,7 @@ func initPostgresBackend() repository.FileRepository {
 	auditEventRepo = pgrepo.NewAuditEventRepository(pool)
 	revokedTokenRepo = pgrepo.NewRevokedTokenRepository(pool)
 
-	return fileRepo
+	return fileRepo, nil
 }
 
 func ensureBootstrapIdentity(ctx context.Context) error {
@@ -273,13 +315,23 @@ func ensureBootstrapIdentity(ctx context.Context) error {
 	return nil
 }
 
-func ensureProductionReadiness() {
-	if err := config.Cfg.ValidateProductionReadiness(); err != nil {
-		panic(err)
+func ensureProductionReadiness() error {
+	if config.Cfg == nil {
+		return fmt.Errorf("配置尚未加载")
 	}
+	if config.Cfg.IsProduction() {
+		if err := config.Cfg.ValidateProductionReadiness(); err != nil {
+			return fmt.Errorf("当前版本仅支持单节点 development 模式（inprocess/session_sqlite）：%w", err)
+		}
+		return fmt.Errorf("当前版本仅支持单节点 development 模式（inprocess/session_sqlite）")
+	}
+	return config.Cfg.ValidateProductionReadiness()
 }
 
-func ensureSupportedBackends() {
+func ensureSupportedBackends() error {
+	if config.Cfg == nil {
+		return fmt.Errorf("配置尚未加载")
+	}
 	requirements := []struct {
 		Env       string
 		Value     string
@@ -300,15 +352,19 @@ func ensureSupportedBackends() {
 			}
 		}
 		if !isSupported {
-			panic("unsupported backend config: " + requirement.Env + "=" + requirement.Value + " is not implemented in this binary")
+			return fmt.Errorf("不支持的后端配置 %s=%s（当前版本仅支持单节点 development 模式（inprocess/session_sqlite））", requirement.Env, requirement.Value)
 		}
 	}
+	return nil
 }
 
-func configuredObjectStorage() storage.ObjectStorage {
+func configuredObjectStorage() (storage.ObjectStorage, error) {
+	if config.Cfg == nil {
+		return nil, fmt.Errorf("配置尚未加载")
+	}
 	switch config.Cfg.StorageProvider {
 	case "local":
-		return localstorage.New(config.Cfg.StorageRoot, "")
+		return localstorage.New(config.Cfg.StorageRoot, ""), nil
 	case "s3":
 		s3Store, err := s3storage.New(context.Background(), s3storage.Config{
 			Endpoint:       config.Cfg.S3Endpoint,
@@ -319,11 +375,11 @@ func configuredObjectStorage() storage.ObjectStorage {
 			ForcePathStyle: config.Cfg.S3ForcePathStyle,
 		})
 		if err != nil {
-			panic("failed to initialize S3 storage: " + err.Error())
+			return nil, fmt.Errorf("初始化 S3 对象存储失败: %w", err)
 		}
-		return s3Store
+		return s3Store, nil
 	default:
-		panic("unsupported storage provider: " + config.Cfg.StorageProvider)
+		return nil, fmt.Errorf("不支持的对象存储类型: %s", config.Cfg.StorageProvider)
 	}
 }
 
@@ -331,7 +387,10 @@ func AuthMiddleware(next http.Handler) http.Handler {
 	return auth.Middleware(tokenManager)(next)
 }
 
-func ensureRequiredConfig() {
+func ensureRequiredConfig() error {
+	if config.Cfg == nil {
+		return fmt.Errorf("配置尚未加载")
+	}
 	required := map[string]string{
 		"AUTH_SECRET": config.Cfg.AuthSecret,
 	}
@@ -345,13 +404,14 @@ func ensureRequiredConfig() {
 	}
 	for key, value := range required {
 		if strings.TrimSpace(value) == "" {
-			panic("missing required config: " + key)
+			return fmt.Errorf("缺少必需配置项: %s", key)
 		}
 		if strings.TrimSpace(value) != value {
-			panic(key + " must not contain leading or trailing whitespace")
+			return fmt.Errorf("配置项 %s 不能包含首尾空白字符", key)
 		}
 	}
 	if len(config.Cfg.AuthSecret) < 32 {
-		panic("AUTH_SECRET must contain at least 32 bytes")
+		return fmt.Errorf("AUTH_SECRET 长度至少需要 32 字节")
 	}
+	return nil
 }

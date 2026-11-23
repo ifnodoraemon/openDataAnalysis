@@ -71,12 +71,14 @@ func DecideToolCall(tool Tool, args json.RawMessage, approvals ApprovalStore) Ad
 	if err != nil {
 		return Admission{
 			Kind:   AdmissionDeny,
+			Code:   "invalid_approval_request",
 			Reason: fmt.Sprintf("this action cannot be authorized as requested: %v", err),
 		}
 	}
 	if strings.TrimSpace(request.Action) == "" || strings.TrimSpace(request.ResourceRef) == "" {
 		return Admission{
 			Kind:   AdmissionDeny,
+			Code:   "incomplete_approval_declaration",
 			Reason: "this action does not declare the authorization it requires, so it cannot be approved",
 		}
 	}
@@ -85,6 +87,7 @@ func DecideToolCall(tool Tool, args json.RawMessage, approvals ApprovalStore) Ad
 	if receiptID == "" {
 		return Admission{
 			Kind: AdmissionAsk,
+			Code: "approval_required",
 			Reason: fmt.Sprintf(
 				"action %q on %q requires explicit user authorization and was not executed; no authorization receipt was supplied.",
 				request.Action, request.ResourceRef),
@@ -93,11 +96,12 @@ func DecideToolCall(tool Tool, args json.RawMessage, approvals ApprovalStore) Ad
 	if approvals == nil {
 		return Admission{
 			Kind:   AdmissionDeny,
+			Code:   "no_approval_store",
 			Reason: "no authorization store is available, so this action cannot be verified and must not run",
 		}
 	}
 	if err := approvals.VerifyApproval(receiptID, request); err != nil {
-		return Admission{Kind: AdmissionDeny, Reason: err.Error()}
+		return Admission{Kind: AdmissionDeny, Code: "approval_denied", Reason: err.Error()}
 	}
 	return Admission{Kind: AdmissionAllow}
 }

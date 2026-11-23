@@ -3,6 +3,10 @@ pydantic==2.9.2
 uvicorn==0.30.0
 pandas==2.2.2
 numpy==1.26.4
+# Parquet is the columnar format the data-analysis agent encounters most
+# often; pandas' parquet engine needs pyarrow installed. 16.1.0 is the
+# version paired with pandas 2.2.2 in its own CI and ships cp312 wheels.
+pyarrow==16.1.0
 matplotlib==3.9.2
 scipy==1.14.1
 scikit-learn==1.5.1

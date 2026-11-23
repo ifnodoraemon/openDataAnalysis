@@ -268,17 +268,28 @@ func TestInspectReportStateToolReturnsFactsOnly(t *testing.T) {
 	}
 }
 
-func TestInspectReportEditStateToolWholeReportScope(t *testing.T) {
+// editScopeOf returns the edit_scope facts carried by a merged
+// state_report_inspect payload.
+func editScopeOf(t *testing.T, payload map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	scope, ok := payload["edit_scope"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected edit_scope facts, got %#v", payload["edit_scope"])
+	}
+	return scope
+}
+
+func TestInspectReportStateToolEditScopeWholeReport(t *testing.T) {
 	t.Parallel()
 
-	tool := &InspectReportEditStateTool{
-		EditState: &tools.ReportEditState{
-			ScopeKindValue: "whole_report",
-		},
+	tool := &InspectReportStateTool{
 		ReportState: &tools.ReportState{
 			Blocks: []tools.ReportBlock{
 				{ID: "analysis", Kind: "markdown", Title: "Sales Analysis", Content: "body"},
 			},
+		},
+		EditState: &tools.ReportEditState{
+			ScopeKindValue: "whole_report",
 		},
 	}
 
@@ -291,28 +302,28 @@ func TestInspectReportEditStateToolWholeReportScope(t *testing.T) {
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if payload["tool"] != "state_report_edit_inspect" {
+	if payload["tool"] != "state_report_inspect" {
 		t.Fatalf("unexpected tool: %#v", payload["tool"])
 	}
-	if payload["scope_kind"] != "whole_report" {
-		t.Fatalf("expected whole_report scope, got %#v", payload["scope_kind"])
+	if payload["edit_scope_active"] != true {
+		t.Fatalf("expected edit_scope_active=true, got %#v", payload["edit_scope_active"])
 	}
-	if payload["ui_summary"] != "当前正在编辑整份报告。" {
+	scope := editScopeOf(t, payload)
+	if scope["scope_kind"] != "whole_report" {
+		t.Fatalf("expected whole_report scope, got %#v", scope["scope_kind"])
+	}
+	if _, exists := scope["target_block"]; exists {
+		t.Fatalf("did not expect target_block for whole-report scope: %#v", scope["target_block"])
+	}
+	if summary, _ := payload["ui_summary"].(string); !strings.Contains(summary, "当前正在编辑整份报告。") {
 		t.Fatalf("unexpected ui_summary: %#v", payload["ui_summary"])
-	}
-	if _, exists := payload["target_block"]; exists {
-		t.Fatalf("did not expect target_block for whole-report scope: %#v", payload["target_block"])
 	}
 }
 
-func TestInspectReportEditStateToolChartScope(t *testing.T) {
+func TestInspectReportStateToolEditScopeChart(t *testing.T) {
 	t.Parallel()
 
-	tool := &InspectReportEditStateTool{
-		EditState: &tools.ReportEditState{
-			ScopeKindValue: "partial_chart",
-			TargetChartID:  "chart_sales",
-		},
+	tool := &InspectReportStateTool{
 		ReportState: &tools.ReportState{
 			Blocks: []tools.ReportBlock{
 				{ID: "analysis", Kind: "chart", Title: "销售趋势", ChartID: "chart_sales"},
@@ -321,6 +332,10 @@ func TestInspectReportEditStateToolChartScope(t *testing.T) {
 				{ID: "chart_sales"},
 			},
 		},
+		EditState: &tools.ReportEditState{
+			ScopeKindValue: "partial_chart",
+			TargetChartID:  "chart_sales",
+		},
 	}
 
 	result, err := tool.Execute(json.RawMessage(`{}`))
@@ -332,25 +347,31 @@ func TestInspectReportEditStateToolChartScope(t *testing.T) {
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if payload["scope_kind"] != "partial_chart" {
-		t.Fatalf("expected partial_chart scope, got %#v", payload["scope_kind"])
+	scope := editScopeOf(t, payload)
+	if scope["scope_kind"] != "partial_chart" {
+		t.Fatalf("expected partial_chart scope, got %#v", scope["scope_kind"])
 	}
-	if payload["ui_summary"] != "当前正在局部编辑图表 chart_sales。" {
-		t.Fatalf("unexpected ui_summary: %#v", payload["ui_summary"])
-	}
-	targetChart, ok := payload["target_chart"].(map[string]interface{})
+	targetChart, ok := scope["target_chart"].(map[string]interface{})
 	if !ok || targetChart["id"] != "chart_sales" {
-		t.Fatalf("expected target_chart payload, got %#v", payload["target_chart"])
+		t.Fatalf("expected target_chart payload, got %#v", scope["target_chart"])
 	}
-	if _, exists := payload["target_block"]; exists {
-		t.Fatalf("did not expect target_block for chart-only scope: %#v", payload["target_block"])
+	if _, exists := scope["target_block"]; exists {
+		t.Fatalf("did not expect target_block for chart-only scope: %#v", scope["target_block"])
+	}
+	if summary, _ := payload["ui_summary"].(string); !strings.Contains(summary, "当前正在局部编辑图表 chart_sales。") {
+		t.Fatalf("unexpected ui_summary: %#v", payload["ui_summary"])
 	}
 }
 
-func TestInspectReportEditStateToolSelectionScope(t *testing.T) {
+func TestInspectReportStateToolEditScopeSelection(t *testing.T) {
 	t.Parallel()
 
-	tool := &InspectReportEditStateTool{
+	tool := &InspectReportStateTool{
+		ReportState: &tools.ReportState{
+			Blocks: []tools.ReportBlock{
+				{ID: "analysis", Kind: "markdown", Title: "销售结论", Content: "body"},
+			},
+		},
 		EditState: &tools.ReportEditState{
 			ScopeKindValue:    "partial_selection",
 			TargetBlockID:     "analysis",
@@ -360,11 +381,6 @@ func TestInspectReportEditStateToolSelectionScope(t *testing.T) {
 			SelectionEnd:      20,
 			SelectionRangeSet: true,
 		},
-		ReportState: &tools.ReportState{
-			Blocks: []tools.ReportBlock{
-				{ID: "analysis", Kind: "markdown", Title: "销售结论", Content: "body"},
-			},
-		},
 	}
 
 	result, err := tool.Execute(json.RawMessage(`{}`))
@@ -376,32 +392,37 @@ func TestInspectReportEditStateToolSelectionScope(t *testing.T) {
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if payload["scope_kind"] != "partial_selection" {
-		t.Fatalf("expected partial_selection scope, got %#v", payload["scope_kind"])
+	scope := editScopeOf(t, payload)
+	if scope["scope_kind"] != "partial_selection" {
+		t.Fatalf("expected partial_selection scope, got %#v", scope["scope_kind"])
 	}
-	if payload["selection_start"] != float64(12) || payload["selection_end"] != float64(20) {
-		t.Fatalf("expected selection range payload, got start=%#v end=%#v", payload["selection_start"], payload["selection_end"])
+	if scope["selection_start"] != float64(12) || scope["selection_end"] != float64(20) {
+		t.Fatalf("expected selection range payload, got start=%#v end=%#v", scope["selection_start"], scope["selection_end"])
 	}
-	if payload["ui_summary"] != "当前正在局部编辑内容块 analysis 的 12-20 区间。" {
+	if scope["selection_text"] != "其中这句需要重写" {
+		t.Fatalf("expected selection_text payload, got %#v", scope["selection_text"])
+	}
+	targetBlock, ok := scope["target_block"].(map[string]interface{})
+	if !ok || targetBlock["id"] != "analysis" {
+		t.Fatalf("expected grounded target_block payload, got %#v", scope["target_block"])
+	}
+	if summary, _ := payload["ui_summary"].(string); !strings.Contains(summary, "当前正在局部编辑内容块 analysis 的 12-20 区间。") {
 		t.Fatalf("unexpected ui_summary: %#v", payload["ui_summary"])
-	}
-	if payload["selection_text"] != "其中这句需要重写" {
-		t.Fatalf("expected selection_text payload, got %#v", payload["selection_text"])
 	}
 }
 
-func TestInspectReportEditStateToolLayoutScope(t *testing.T) {
+func TestInspectReportStateToolEditScopeLayout(t *testing.T) {
 	t.Parallel()
 
-	tool := &InspectReportEditStateTool{
-		EditState: &tools.ReportEditState{
-			ScopeKindValue: "layout",
-		},
+	tool := &InspectReportStateTool{
 		ReportState: &tools.ReportState{
 			Blocks: []tools.ReportBlock{
 				{ID: "analysis", Kind: "markdown", Title: "Sales Analysis", Content: "body"},
 			},
 		},
+		EditState: &tools.ReportEditState{
+			ScopeKindValue: "layout",
+		},
 	}
 
 	result, err := tool.Execute(json.RawMessage(`{}`))
@@ -413,10 +434,11 @@ func TestInspectReportEditStateToolLayoutScope(t *testing.T) {
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if payload["scope_kind"] != "layout" {
-		t.Fatalf("expected layout scope, got %#v", payload["scope_kind"])
+	scope := editScopeOf(t, payload)
+	if scope["scope_kind"] != "layout" {
+		t.Fatalf("expected layout scope, got %#v", scope["scope_kind"])
 	}
-	if payload["ui_summary"] != "当前正在编辑报告布局。" {
+	if summary, _ := payload["ui_summary"].(string); !strings.Contains(summary, "当前正在编辑报告布局。") {
 		t.Fatalf("unexpected ui_summary: %#v", payload["ui_summary"])
 	}
 }

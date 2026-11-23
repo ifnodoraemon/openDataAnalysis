@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/ifnodoraemon/openDataAnalysis/data"
@@ -17,8 +21,14 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/repository"
 )
 
-const liveQueryRowLimit = 200
-const liveQueryProbeRows = liveQueryRowLimit + 1
+const (
+	liveQueryRowLimit           = 200
+	liveQueryProbeRows          = liveQueryRowLimit + 1
+	liveMaxMaterializeProbeRows = 50001
+	liveMaxResultBytes          = 32 * 1024 * 1024
+	liveMaxTimeoutSeconds       = 60
+	liveLargeTableRowThreshold  = 1000000
+)
 
 // scanLiveQueryRows streams up to maxRows rows; maxRows is the probe bound
 // (enforced row limit + 1) so the caller-declared limit is the limit actually
@@ -38,7 +48,9 @@ func scanLiveQueryRows(ctx context.Context, rows *sql.Rows, dialect string, maxR
 		}
 		seenColumns[column] = struct{}{}
 	}
+	colTypes, _ := rows.ColumnTypes()
 	result := make([]map[string]interface{}, 0, 16)
+	totalBytes := 0
 	for rows.Next() {
 		values := make([]interface{}, len(columns))
 		valuePtrs := make([]interface{}, len(columns))
@@ -49,12 +61,18 @@ func scanLiveQueryRows(ctx context.Context, rows *sql.Rows, dialect string, maxR
 			return nil, fmt.Errorf("failed to scan live query row: %w", err)
 		}
 		row := make(map[string]interface{}, len(columns))
+		totalBytes += len(columns) * 32
 		for i, column := range columns {
-			if raw, ok := values[i].([]byte); ok {
-				row[column] = string(raw)
-			} else {
-				row[column] = values[i]
+			var dbTypeName string
+			if i < len(colTypes) && colTypes[i] != nil {
+				dbTypeName = colTypes[i].DatabaseTypeName()
 			}
+			normalizedVal := normalizeLiveScannedValue(values[i], dbTypeName)
+			row[column] = normalizedVal
+			totalBytes += estimateLiveValueBytes(normalizedVal)
+		}
+		if totalBytes > liveMaxResultBytes {
+			return nil, fmt.Errorf("live query result exceeds %d MiB memory limit", liveMaxResultBytes/(1024*1024))
 		}
 		result = append(result, row)
 		if len(result) >= maxRows {
@@ -78,6 +96,9 @@ type LiveColumn struct {
 type LiveObjectMetadata struct {
 	Columns          []LiveColumn `json:"columns"`
 	RowCountEstimate int64        `json:"row_count_estimate"`
+	PrimaryKeys      []string     `json:"primary_keys,omitempty"`
+	IndexedColumns   []string     `json:"indexed_columns,omitempty"`
+	PartitionKeys    []string     `json:"partition_keys,omitempty"`
 }
 
 type LiveQueryRows struct {
@@ -141,6 +162,9 @@ type LiveTableDescription struct {
 	Estimated        bool           `json:"estimated"`
 	ColumnCount      int            `json:"column_count"`
 	Columns          []LiveColumn   `json:"columns"`
+	PrimaryKeys      []string       `json:"primary_keys,omitempty"`
+	IndexedColumns   []string       `json:"indexed_columns,omitempty"`
+	PartitionKeys    []string       `json:"partition_keys,omitempty"`
 	Sample           *LiveQueryRows `json:"sample,omitempty"`
 	SampleRows       int            `json:"sample_rows"`
 	Warnings         []string       `json:"warnings,omitempty"`
@@ -171,6 +195,200 @@ func (s *SourceService) resolveLiveConnector(sourceType domain.SourceType) (Live
 	return connector, nil
 }
 
+func estimateLiveValueBytes(val interface{}) int {
+	switch v := val.(type) {
+	case nil:
+		return 0
+	case string:
+		return len(v) + 16
+	case []byte:
+		return len(v) + 16
+	default:
+		return 16
+	}
+}
+
+func normalizeLiveScannedValue(val interface{}, dbTypeName string) interface{} {
+	upperType := strings.ToUpper(strings.TrimSpace(dbTypeName))
+	switch typed := val.(type) {
+	case time.Time:
+		if unwrapLiveDatabaseType(upperType) == "DATE" || (typed.Hour() == 0 && typed.Minute() == 0 && typed.Second() == 0 && typed.Nanosecond() == 0 && upperType == "") {
+			return typed.Format("2006-01-02")
+		}
+		return typed.UTC().Format(time.RFC3339)
+	case json.Number:
+		if isIntegerLiveDatabaseType(upperType) || isDecimalOrFloatLiveDatabaseType(upperType) {
+			return parseLiveNumericText(typed.String(), upperType)
+		}
+		if i, err := typed.Int64(); err == nil {
+			return i
+		}
+		if f, err := typed.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f
+		}
+		return typed.String()
+	case []byte:
+		if isBinaryLiveDatabaseType(upperType) || !utf8.Valid(typed) {
+			return "0x" + hex.EncodeToString(typed)
+		}
+		return parseLiveNumericText(string(typed), upperType)
+	case string:
+		if isIntegerLiveDatabaseType(upperType) || isDecimalOrFloatLiveDatabaseType(upperType) {
+			return parseLiveNumericText(typed, upperType)
+		}
+		return typed
+	default:
+		return val
+	}
+}
+
+func unwrapLiveDatabaseType(upperType string) string {
+	t := strings.ToUpper(strings.TrimSpace(upperType))
+	for {
+		switch {
+		case strings.HasPrefix(t, "LOWCARDINALITY(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("LOWCARDINALITY(") : len(t)-1])
+			continue
+		case strings.HasPrefix(t, "NULLABLE(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("NULLABLE(") : len(t)-1])
+			continue
+		}
+		break
+	}
+	if idx := strings.IndexByte(t, '('); idx > 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	return t
+}
+
+func isBinaryLiveDatabaseType(upperType string) bool {
+	switch unwrapLiveDatabaseType(upperType) {
+	case "BYTEA", "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIntegerLiveDatabaseType(upperType string) bool {
+	switch unwrapLiveDatabaseType(upperType) {
+	case "INT", "INT2", "INT4", "INT8", "INT16", "INT32", "INT64",
+		"UINT8", "UINT16", "UINT32", "UINT64",
+		"INTEGER", "SMALLINT", "BIGINT", "TINYINT", "MEDIUMINT",
+		"UNSIGNED INT", "UNSIGNED BIGINT", "UNSIGNED SMALLINT", "UNSIGNED TINYINT", "UNSIGNED MEDIUMINT":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDecimalOrFloatLiveDatabaseType(upperType string) bool {
+	switch unwrapLiveDatabaseType(upperType) {
+	case "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256",
+		"NUMERIC", "NEWDECIMAL", "FLOAT", "FLOAT4", "FLOAT8", "FLOAT32", "FLOAT64",
+		"DOUBLE", "DOUBLE PRECISION", "REAL":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseLiveNumericText(raw string, upperType string) interface{} {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	unwrapped := unwrapLiveDatabaseType(upperType)
+	if isIntegerLiveDatabaseType(unwrapped) {
+		if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return parsed
+		}
+		if strings.HasPrefix(unwrapped, "UNSIGNED") || strings.HasPrefix(unwrapped, "UINT") {
+			if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+				return parsed
+			}
+		}
+		return raw
+	}
+	if isDecimalOrFloatLiveDatabaseType(unwrapped) {
+		if hasSafeFloatSignificantDigits(trimmed, 15) {
+			if parsed, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+				return parsed
+			}
+		}
+		return raw
+	}
+	return raw
+}
+
+func hasSafeFloatSignificantDigits(text string, limit int) bool {
+	digits := 0
+	seenNonZero := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if ch == 'e' || ch == 'E' {
+			break
+		}
+		if ch >= '0' && ch <= '9' {
+			if ch != '0' || seenNonZero {
+				seenNonZero = true
+				digits++
+				if digits > limit {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func liveAllowlistKey(schema, name string) string {
+	return strings.ToLower(strings.TrimSpace(schema)) + "." + strings.ToLower(strings.TrimSpace(name))
+}
+
+func splitCatalogAndSchema(schema string) (catalog, dbSchema string) {
+	parts := strings.Split(strings.TrimSpace(schema), ".")
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	return "", strings.TrimSpace(schema)
+}
+
+func (s *SourceService) loadConfiguredAllowlist(ctx context.Context, sourceID string) (map[string]AllowlistEntry, bool, error) {
+	allowlist, hasAllowlist, _, err := s.loadConfiguredSourceBoundaryConfig(ctx, sourceID)
+	return allowlist, hasAllowlist, err
+}
+
+func (s *SourceService) loadConfiguredSourceBoundaryConfig(ctx context.Context, sourceID string) (map[string]AllowlistEntry, bool, string, error) {
+	if s.SourceConfigRepo == nil {
+		return nil, false, "", nil
+	}
+	cfg, err := s.SourceConfigRepo.GetBySourceID(ctx, sourceID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, false, "", nil
+	}
+	if err != nil {
+		return nil, false, "", err
+	}
+	var parsed struct {
+		DatabaseName string           `json:"database_name"`
+		Allowlist    []AllowlistEntry `json:"allowlist"`
+	}
+	if err := json.Unmarshal([]byte(cfg.ConfigJSON), &parsed); err != nil {
+		return nil, false, "", fmt.Errorf("failed to parse source allowlist config: %w", err)
+	}
+	entries := make(map[string]AllowlistEntry, len(parsed.Allowlist))
+	for _, entry := range parsed.Allowlist {
+		kind := strings.TrimSpace(entry.Kind)
+		if kind == "" {
+			kind = "table"
+		}
+		entry.Kind = kind
+		entries[liveAllowlistKey(entry.Schema, entry.Name)] = entry
+	}
+	return entries, true, strings.ToLower(strings.TrimSpace(parsed.DatabaseName)), nil
+}
+
 func (s *SourceService) BindLiveSourceObject(ctx context.Context, req LiveBindRequest) (*SnapshotImportResult, error) {
 	if req.SourceID == "" || req.SessionID == "" || req.WorkspaceID == "" {
 		return nil, fmt.Errorf("source_id, workspace_id and session_id are required")
@@ -181,6 +399,9 @@ func (s *SourceService) BindLiveSourceObject(ctx context.Context, req LiveBindRe
 	if err := validateExactConfigText("object_name", req.Object.Name); err != nil {
 		return nil, err
 	}
+	if isSystemSchema(req.Object.Schema) {
+		return nil, fmt.Errorf("system schema %q cannot be bound as a live source object", req.Object.Schema)
+	}
 
 	source, err := s.DataSourceRepo.GetByID(ctx, req.SourceID)
 	if err != nil {
@@ -188,6 +409,18 @@ func (s *SourceService) BindLiveSourceObject(ctx context.Context, req LiveBindRe
 	}
 	if source.WorkspaceID != req.WorkspaceID {
 		return nil, repository.ErrNotFound
+	}
+	if source.Status != "" && source.Status != domain.SourceStatusActive {
+		return nil, fmt.Errorf("data source %s is %s and unavailable for live binding", source.ID, source.Status)
+	}
+	allowlist, hasAllowlist, err := s.loadConfiguredAllowlist(ctx, req.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	if hasAllowlist {
+		if _, allowed := allowlist[liveAllowlistKey(req.Object.Schema, req.Object.Name)]; !allowed {
+			return nil, fmt.Errorf("object %s.%s is not in allowlist for source %s", req.Object.Schema, req.Object.Name, req.SourceID)
+		}
 	}
 	connector, err := s.resolveLiveConnector(source.SourceType)
 	if err != nil {
@@ -231,10 +464,18 @@ func (s *SourceService) BindLiveSourceObject(ctx context.Context, req LiveBindRe
 			Estimated:    true,
 		})
 	}
+	qualifiedName, err := connectorQualifyName(connector, req.Object.Schema, req.Object.Name)
+	if err != nil {
+		factErr := s.failSnapshotIfPresent(ctx, snapshotID, err)
+		return nil, errors.Join(err, factErr)
+	}
 	schemaInfo := &data.SchemaInfo{
-		TableName: connectorQualifyName(connector, req.Object.Schema, req.Object.Name),
-		RowCount:  int(metadata.RowCountEstimate),
-		Columns:   columns,
+		TableName:     qualifiedName,
+		RowCount:      int(metadata.RowCountEstimate),
+		Columns:       columns,
+		PrimaryKeys:   append([]string(nil), metadata.PrimaryKeys...),
+		IndexedCols:   append([]string(nil), metadata.IndexedColumns...),
+		PartitionKeys: append([]string(nil), metadata.PartitionKeys...),
 		Sampling: data.SamplingInfo{
 			Method:     "live_catalog",
 			SourceRows: int(metadata.RowCountEstimate),
@@ -300,19 +541,68 @@ func buildLiveProfileFacts(schema *data.SchemaInfo) ProfiledFacts {
 	}
 	facts.Warnings = append(facts.Warnings,
 		"live source: row_count is an engine statistics estimate; column statistics are structural facts from the upstream catalog, not computed values")
+	if schema != nil && len(schema.PartitionKeys) > 0 {
+		facts.Warnings = append(facts.Warnings,
+			fmt.Sprintf("live source partition keys: %s", strings.Join(schema.PartitionKeys, ", ")))
+	}
+	if schema != nil && len(schema.PrimaryKeys) > 0 {
+		facts.Warnings = append(facts.Warnings,
+			fmt.Sprintf("live source primary keys: %s", strings.Join(schema.PrimaryKeys, ", ")))
+	}
 	return facts
 }
 
-func connectorQualifyName(connector LiveQueryConnector, schema, name string) string {
+func qualifyUpstreamObject(schema, name string, quoter func(string) (string, error)) (string, error) {
+	if err := validateExactConfigText("schema_name", schema); err != nil {
+		return "", fmt.Errorf("invalid schema identifier: %w", err)
+	}
+	if err := validateExactConfigText("object_name", name); err != nil {
+		return "", fmt.Errorf("invalid object identifier: %w", err)
+	}
+	schemaParts := strings.Split(schema, ".")
+	if len(schemaParts) > 2 {
+		return "", fmt.Errorf("invalid schema identifier %q: at most catalog.schema is allowed", schema)
+	}
+	quotedParts := make([]string, 0, len(schemaParts)+1)
+	for _, part := range schemaParts {
+		if part == "" || strings.TrimSpace(part) != part {
+			return "", fmt.Errorf("invalid schema identifier %q", schema)
+		}
+		quoted, err := quoter(part)
+		if err != nil {
+			return "", fmt.Errorf("invalid schema identifier: %w", err)
+		}
+		quotedParts = append(quotedParts, quoted)
+	}
+	quotedName, err := quoter(name)
+	if err != nil {
+		return "", fmt.Errorf("invalid object identifier: %w", err)
+	}
+	quotedParts = append(quotedParts, quotedName)
+	return strings.Join(quotedParts, "."), nil
+}
+
+func connectorQualifyName(connector LiveQueryConnector, schema, name string) (string, error) {
 	if qualifier, ok := connector.(LiveObjectQualifier); ok {
 		return qualifier.QualifyObject(schema, name)
 	}
-	return schema + "." + name
+	if err := validateExactConfigText("schema_name", schema); err != nil {
+		return "", err
+	}
+	if err := validateExactConfigText("object_name", name); err != nil {
+		return "", err
+	}
+	return schema + "." + name, nil
 }
 
 type LiveObjectQualifier interface {
-	QualifyObject(schema, name string) string
+	QualifyObject(schema, name string) (string, error)
 }
+
+var (
+	_ LiveObjectQualifier = (*PostgresConnector)(nil)
+	_ LiveObjectQualifier = (*MySQLConnector)(nil)
+)
 
 func (s *SourceService) requireLiveBinding(ctx context.Context, sessionID, workspaceID, sourceID string) (*domain.DataSource, error) {
 	source, _, err := s.requireLiveBindings(ctx, sessionID, workspaceID, sourceID)
@@ -326,6 +616,9 @@ func (s *SourceService) requireLiveBindings(ctx context.Context, sessionID, work
 	}
 	if source.WorkspaceID != workspaceID {
 		return nil, nil, repository.ErrNotFound
+	}
+	if source.Status != "" && source.Status != domain.SourceStatusActive {
+		return nil, nil, fmt.Errorf("data source %s is %s and unavailable for live operations", source.ID, source.Status)
 	}
 	bindings, err := s.SessionSourceBindingRepo.GetBySession(ctx, sessionID)
 	if err != nil {
@@ -348,15 +641,15 @@ func (s *SourceService) ExecuteSessionLiveQuery(ctx context.Context, call LiveQu
 	if call.SessionID == "" || call.WorkspaceID == "" || call.SourceID == "" {
 		return nil, fmt.Errorf("session_id, workspace_id and source_id are required")
 	}
-	if call.TimeoutSeconds < 1 || call.TimeoutSeconds > int(data.QueryTimeoutLarge/time.Second) {
-		return nil, fmt.Errorf("timeout_seconds must be between 1 and %d", int(data.QueryTimeoutLarge/time.Second))
+	if call.TimeoutSeconds < 1 || call.TimeoutSeconds > liveMaxTimeoutSeconds {
+		return nil, fmt.Errorf("timeout_seconds must be between 1 and %d", liveMaxTimeoutSeconds)
 	}
 	maxRows := call.MaxRows
 	if maxRows == 0 {
 		maxRows = liveQueryProbeRows
 	}
-	if maxRows < 2 || maxRows > liveQueryProbeRows {
-		return nil, fmt.Errorf("max_rows must be between 2 and %d", liveQueryProbeRows)
+	if maxRows < 2 || maxRows > liveMaxMaterializeProbeRows {
+		return nil, fmt.Errorf("max_rows must be between 2 and %d", liveMaxMaterializeProbeRows)
 	}
 	normalizedSQL, err := data.NormalizeReadOnlyQuery(call.SQL)
 	if err != nil {
@@ -366,22 +659,96 @@ func (s *SourceService) ExecuteSessionLiveQuery(ctx context.Context, call LiveQu
 	if err != nil {
 		return nil, err
 	}
-	if err := s.enforceLiveQueryObjectBoundary(ctx, call.SessionID, call.SourceID, bindings, normalizedSQL); err != nil {
-		return nil, err
-	}
 	connector, err := s.resolveLiveConnector(source.SourceType)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.enforceLiveQueryObjectBoundary(ctx, call.SessionID, call.SourceID, connector.Dialect(), bindings, normalizedSQL); err != nil {
 		return nil, err
 	}
 	return connector.ExecuteLiveQuery(ctx, call.SourceID, s.credentialSecret, normalizedSQL, call.TimeoutSeconds, maxRows)
 }
 
+func isSystemSchemaSegment(segment string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(segment))
+	switch normalized {
+	case "pg_catalog", "information_schema", "mysql", "performance_schema", "sys", "pg_toast", "system":
+		return true
+	default:
+		return strings.HasPrefix(normalized, "pg_temp")
+	}
+}
+
+func isSystemSchema(schema string) bool {
+	for _, part := range strings.Split(schema, ".") {
+		if isSystemSchemaSegment(part) {
+			return true
+		}
+	}
+	return false
+}
+
 // enforceLiveQueryObjectBoundary is a guardrail, not workflow logic: it blocks
-// live SQL that references objects outside the session's live-bound objects.
-// Bound objects come from the user-configured datasource allowlist at bind
-// time; CTE names defined in the query itself are allowed.
-func (s *SourceService) enforceLiveQueryObjectBoundary(ctx context.Context, sessionID, sourceID string, bindings []domain.SessionSourceBinding, normalizedSQL string) error {
-	allowed := make(map[string]struct{})
+// live SQL that references objects outside the session's live-bound objects,
+// references system schemas, uses ambiguous unqualified names, or references no
+// bound table at all. CTE names defined in the query itself are excluded.
+type liveBoundObjectMeta struct {
+	snapshotID string
+	rowCount   int
+	qualified  string
+}
+
+func (s *SourceService) loadSnapshotKeyHints(ctx context.Context, sourceID, sessionID, snapshotID string) string {
+	if s.SemanticProfileRepo == nil || snapshotID == "" {
+		return ""
+	}
+	profiles, err := s.SemanticProfileRepo.ListBySource(ctx, sourceID)
+	if err != nil {
+		return ""
+	}
+	profile, err := selectProfileForSnapshot(profiles, sessionID, snapshotID)
+	if err != nil || profile == nil {
+		return ""
+	}
+	var facts ProfiledFacts
+	if err := json.Unmarshal([]byte(profile.ProfileJSON), &facts); err != nil || facts.Schema == nil {
+		return ""
+	}
+	var hints []string
+	for _, col := range facts.Schema.PartitionKeys {
+		hints = appendUniqueOrdered(hints, col)
+	}
+	for _, col := range facts.Schema.IndexedCols {
+		hints = appendUniqueOrdered(hints, col)
+	}
+	for _, col := range facts.Schema.PrimaryKeys {
+		hints = appendUniqueOrdered(hints, col)
+	}
+	if len(hints) == 0 {
+		return ""
+	}
+	if len(hints) > 5 {
+		hints = hints[:5]
+	}
+	return " on partition/indexed columns [" + strings.Join(hints, ", ") + "]"
+}
+
+func (s *SourceService) enforceLiveQueryObjectBoundary(ctx context.Context, sessionID, sourceID, dialect string, bindings []domain.SessionSourceBinding, normalizedSQL string) error {
+	allowlist, hasAllowlist, configuredDBLower, err := s.loadConfiguredSourceBoundaryConfig(ctx, sourceID)
+	if err != nil {
+		return err
+	}
+	type qualifiedKey struct {
+		schema string
+		name   string
+	}
+	qualifiedAllowed := make(map[qualifiedKey]liveBoundObjectMeta)
+	twoPartCounts := make(map[qualifiedKey]int)
+	twoPartObjects := make(map[qualifiedKey]liveBoundObjectMeta)
+	bareCounts := make(map[string]int)
+	bareObjects := make(map[string]liveBoundObjectMeta)
+	boundNames := make([]string, 0, len(bindings))
+	sawLiveBinding := false
 	for _, binding := range bindings {
 		if binding.SourceID != sourceID {
 			continue
@@ -393,26 +760,126 @@ func (s *SourceService) enforceLiveQueryObjectBoundary(ctx context.Context, sess
 		if snapshot.Mode != domain.SnapshotModeLive {
 			continue
 		}
-		allowed[strings.ToLower(snapshot.UpstreamSchema+"."+snapshot.UpstreamObject)] = struct{}{}
-		allowed[strings.ToLower(snapshot.UpstreamObject)] = struct{}{}
-	}
-	if len(allowed) == 0 {
-		return fmt.Errorf("session %s has no live-bound objects for source %s; bind an object first", sessionID, sourceID)
-	}
-
-	for _, ref := range data.ExtractQueryTableRefs(normalizedSQL) {
-		normalized := strings.ToLower(strings.TrimSpace(ref))
-		if _, ok := allowed[normalized]; ok {
+		sawLiveBinding = true
+		schemaLower := strings.ToLower(strings.TrimSpace(snapshot.UpstreamSchema))
+		nameLower := strings.ToLower(strings.TrimSpace(snapshot.UpstreamObject))
+		if isSystemSchema(schemaLower) {
 			continue
 		}
-		names := make([]string, 0, len(allowed))
-		for key := range allowed {
-			if strings.Contains(key, ".") {
-				names = append(names, key)
+		if hasAllowlist {
+			if _, allowed := allowlist[liveAllowlistKey(schemaLower, nameLower)]; !allowed {
+				continue
 			}
 		}
-		sort.Strings(names)
-		return fmt.Errorf("live query references %q which is outside the session's bound objects; bound objects for this source: %s (schema-qualified names are required for cross-schema references)", ref, strings.Join(names, ", "))
+		key := qualifiedKey{schema: schemaLower, name: nameLower}
+		if _, seen := qualifiedAllowed[key]; !seen {
+			qualifiedName := schemaLower + "." + nameLower
+			meta := liveBoundObjectMeta{
+				snapshotID: snapshot.ID,
+				rowCount:   snapshot.RowCount,
+				qualified:  qualifiedName,
+			}
+			qualifiedAllowed[key] = meta
+			bareCounts[nameLower]++
+			bareObjects[nameLower] = meta
+			if catPart, subSchemaPart := splitCatalogAndSchema(schemaLower); catPart != "" {
+				twoKey := qualifiedKey{schema: subSchemaPart, name: nameLower}
+				twoPartCounts[twoKey]++
+				twoPartObjects[twoKey] = meta
+			}
+			boundNames = append(boundNames, qualifiedName)
+		}
+	}
+	if len(qualifiedAllowed) == 0 {
+		if sawLiveBinding && hasAllowlist {
+			return fmt.Errorf("session %s bound objects for source %s are no longer in the source allowlist", sessionID, sourceID)
+		}
+		return fmt.Errorf("session %s has no live-bound objects for source %s; bind an object first", sessionID, sourceID)
+	}
+	sort.Strings(boundNames)
+
+	refs, err := data.ExtractQueryTableRefsForDialect(normalizedSQL, dialect)
+	if err != nil {
+		return err
+	}
+	if len(refs) == 0 {
+		return fmt.Errorf("live query must reference at least one bound table or view (%s)", strings.Join(boundNames, ", "))
+	}
+
+	var matchedLarge []liveBoundObjectMeta
+	for _, ref := range refs {
+		switch len(ref.Parts) {
+		case 1:
+			bareLower := strings.ToLower(strings.TrimSpace(ref.Parts[0]))
+			switch bareCounts[bareLower] {
+			case 1:
+				if meta := bareObjects[bareLower]; meta.rowCount >= liveLargeTableRowThreshold {
+					matchedLarge = append(matchedLarge, meta)
+				}
+				continue
+			case 0:
+				return fmt.Errorf("live query references %q which is outside the session's bound objects; bound objects for this source: %s (schema-qualified names are required for cross-schema references)", ref.String(), strings.Join(boundNames, ", "))
+			default:
+				return fmt.Errorf("unqualified table reference %q is ambiguous across bound schemas; use a schema-qualified name (%s)", ref.String(), strings.Join(boundNames, ", "))
+			}
+		case 2:
+			schemaLower := strings.ToLower(strings.TrimSpace(ref.Parts[0]))
+			nameLower := strings.ToLower(strings.TrimSpace(ref.Parts[1]))
+			if isSystemSchema(schemaLower) {
+				return fmt.Errorf("live query cannot reference system schema %q", ref.Parts[0])
+			}
+			key2 := qualifiedKey{schema: schemaLower, name: nameLower}
+			if meta, ok := qualifiedAllowed[key2]; ok {
+				if meta.rowCount >= liveLargeTableRowThreshold {
+					matchedLarge = append(matchedLarge, meta)
+				}
+				continue
+			}
+			switch twoPartCounts[key2] {
+			case 1:
+				if meta := twoPartObjects[key2]; meta.rowCount >= liveLargeTableRowThreshold {
+					matchedLarge = append(matchedLarge, meta)
+				}
+				continue
+			case 0:
+				return fmt.Errorf("live query references %q which is outside the session's bound objects; bound objects for this source: %s (schema-qualified names are required for cross-schema references)", ref.String(), strings.Join(boundNames, ", "))
+			default:
+				return fmt.Errorf("table reference %q is ambiguous across bound catalogs; use a catalog.schema.table name (%s)", ref.String(), strings.Join(boundNames, ", "))
+			}
+		case 3:
+			catLower := strings.ToLower(strings.TrimSpace(ref.Parts[0]))
+			schemaLower := strings.ToLower(strings.TrimSpace(ref.Parts[1]))
+			nameLower := strings.ToLower(strings.TrimSpace(ref.Parts[2]))
+			if isSystemSchema(catLower) || isSystemSchema(schemaLower) {
+				return fmt.Errorf("live query cannot reference system schema %q", ref.Parts[0]+"."+ref.Parts[1])
+			}
+			if meta, ok := qualifiedAllowed[qualifiedKey{schema: catLower + "." + schemaLower, name: nameLower}]; ok {
+				if meta.rowCount >= liveLargeTableRowThreshold {
+					matchedLarge = append(matchedLarge, meta)
+				}
+				continue
+			}
+			if configuredDBLower != "" && catLower == configuredDBLower {
+				if meta, ok := qualifiedAllowed[qualifiedKey{schema: schemaLower, name: nameLower}]; ok {
+					if meta.rowCount >= liveLargeTableRowThreshold {
+						matchedLarge = append(matchedLarge, meta)
+					}
+					continue
+				}
+			}
+			return fmt.Errorf("live query references %q which is outside the session's bound objects; bound objects for this source: %s (schema-qualified names are required for cross-schema references)", ref.String(), strings.Join(boundNames, ", "))
+		default:
+			return fmt.Errorf("live query references %q which is outside the session's bound objects; bound objects for this source: %s", ref.String(), strings.Join(boundNames, ", "))
+		}
+	}
+
+	if len(matchedLarge) > 0 {
+		hasWhere, hasInnerLimit, hasFullScanOp, scanErr := data.InspectReadOnlyQueryScanSafety(normalizedSQL, dialect)
+		if scanErr == nil && !hasWhere && (hasFullScanOp || !hasInnerLimit) {
+			target := matchedLarge[0]
+			hintSuffix := s.loadSnapshotKeyHints(ctx, sourceID, sessionID, target.snapshotID)
+			return fmt.Errorf("live query performs an unfiltered scan or aggregation on large object %q (estimated %d rows); add a WHERE filter%s or explicit LIMIT", target.qualified, target.rowCount, hintSuffix)
+		}
 	}
 	return nil
 }
@@ -430,6 +897,11 @@ func (s *SourceService) ListSessionLiveTables(ctx context.Context, sessionID, wo
 	if err != nil {
 		return nil, err
 	}
+	allowlist, hasAllowlist, err := s.loadConfiguredAllowlist(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	profiles, profErr := s.SemanticProfileRepo.ListBySource(ctx, sourceID)
 	facts := make([]LiveTableFact, 0)
 	for _, binding := range bindings {
 		if binding.SourceID != sourceID {
@@ -442,18 +914,31 @@ func (s *SourceService) ListSessionLiveTables(ctx context.Context, sessionID, wo
 		if snapshot.Mode != domain.SnapshotModeLive {
 			continue
 		}
+		kind := "table"
+		if hasAllowlist {
+			entry, allowed := allowlist[liveAllowlistKey(snapshot.UpstreamSchema, snapshot.UpstreamObject)]
+			if !allowed {
+				continue
+			}
+			if entry.Kind != "" {
+				kind = entry.Kind
+			}
+		}
 		profileID := ""
-		profiles, profErr := s.SemanticProfileRepo.ListBySource(ctx, sourceID)
 		if profErr == nil {
 			if profile, selErr := selectProfileForSnapshot(profiles, sessionID, snapshot.ID); selErr == nil && profile != nil {
 				profileID = profile.ID
 			}
 		}
+		qualifiedName, err := connectorQualifyName(connector, snapshot.UpstreamSchema, snapshot.UpstreamObject)
+		if err != nil {
+			return nil, err
+		}
 		facts = append(facts, LiveTableFact{
 			Schema:           snapshot.UpstreamSchema,
 			Name:             snapshot.UpstreamObject,
-			QualifiedName:    connectorQualifyName(connector, snapshot.UpstreamSchema, snapshot.UpstreamObject),
-			Kind:             "table",
+			QualifiedName:    qualifiedName,
+			Kind:             kind,
 			RowCountEstimate: int64(snapshot.RowCount),
 			Estimated:        true,
 			ProfileID:        profileID,
@@ -471,6 +956,15 @@ func (s *SourceService) DescribeSessionLiveTable(ctx context.Context, call LiveD
 	source, err := s.requireLiveBinding(ctx, call.SessionID, call.WorkspaceID, call.SourceID)
 	if err != nil {
 		return nil, err
+	}
+	allowlist, hasAllowlist, err := s.loadConfiguredAllowlist(ctx, call.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	if hasAllowlist {
+		if _, allowed := allowlist[liveAllowlistKey(call.Schema, call.Name)]; !allowed {
+			return nil, fmt.Errorf("object %s.%s is no longer in allowlist for source %s", call.Schema, call.Name, call.SourceID)
+		}
 	}
 	connector, err := s.resolveLiveConnector(source.SourceType)
 	if err != nil {
@@ -515,22 +1009,28 @@ func (s *SourceService) DescribeSessionLiveTable(ctx context.Context, call LiveD
 		columns = append(columns, LiveColumn{Name: column.Name, DeclaredType: column.DeclaredType})
 	}
 
+	qualifiedName, err := connectorQualifyName(connector, call.Schema, call.Name)
+	if err != nil {
+		return nil, err
+	}
 	description := &LiveTableDescription{
 		SourceID:         call.SourceID,
 		Schema:           call.Schema,
 		Name:             call.Name,
-		QualifiedName:    connectorQualifyName(connector, call.Schema, call.Name),
+		QualifiedName:    qualifiedName,
 		Dialect:          connector.Dialect(),
 		RowCountEstimate: int64(snapshot.RowCount),
 		Estimated:        true,
 		ColumnCount:      len(columns),
 		Columns:          columns,
+		PrimaryKeys:      append([]string(nil), facts.Schema.PrimaryKeys...),
+		IndexedColumns:   append([]string(nil), facts.Schema.IndexedCols...),
+		PartitionKeys:    append([]string(nil), facts.Schema.PartitionKeys...),
 		SampleRows:       call.SampleRows,
 		Warnings:         append([]string(nil), facts.Warnings...),
 	}
 	if call.SampleRows > 0 {
-		qualified := connectorQualifyName(connector, call.Schema, call.Name)
-		sampleSQL := fmt.Sprintf("SELECT * FROM %s LIMIT %d", qualified, call.SampleRows)
+		sampleSQL := fmt.Sprintf("SELECT * FROM %s LIMIT %d", qualifiedName, call.SampleRows)
 		rows, err := connector.ExecuteLiveQuery(ctx, call.SourceID, s.credentialSecret, sampleSQL, int(data.QueryTimeoutLarge/time.Second), call.SampleRows+1)
 		if err != nil {
 			description.Warnings = append(description.Warnings, fmt.Sprintf("sample query failed: %v", err))

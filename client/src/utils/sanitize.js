@@ -105,6 +105,17 @@ const REPORT_REMOVE_TAGS = new Set([
 
 const DANGEROUS_ATTRS = new Set(["id", "content"]);
 
+const REPORT_ALLOWED_DATA_ATTRS = new Set([
+  "data-chart-id",
+  "data-chart-option",
+  "data-block-id",
+  "data-block-kind",
+  "data-block-title",
+  "data-report-title",
+]);
+
+const SYSTEM_LOCAL_PATH_RE = /^\/(?:etc|proc|var|sys|dev|tmp)(?:\/|$)/i;
+
 const SCRIPT_ID_ALLOWLIST = new Set([
   "oda-echarts-loader",
   "oda-chart-runtime",
@@ -128,7 +139,10 @@ function sanitizeURL(value) {
   // Browsers normalize backslashes to slashes, so "/\evil.com" parses as the
   // protocol-relative URL "//evil.com" despite not starting with "//".
   if (raw.includes("\\")) return "";
-  if (raw.startsWith("#") || raw.startsWith("/")) return raw;
+  if (raw.startsWith("#")) return raw;
+  if (raw.startsWith("/")) {
+    return SYSTEM_LOCAL_PATH_RE.test(raw) ? "" : raw;
+  }
   try {
     const parsed = new URL(raw, window.location.origin);
     return SAFE_URL_PROTOCOLS.has(parsed.protocol) ? raw : "";
@@ -141,7 +155,9 @@ function isSameOriginURL(value) {
   const raw = String(value || "").trim();
   if (!raw) return false;
   if (raw.includes("\\")) return false;
-  if (raw.startsWith("/") && !raw.startsWith("//")) return true;
+  if (raw.startsWith("/") && !raw.startsWith("//")) {
+    return !SYSTEM_LOCAL_PATH_RE.test(raw);
+  }
   try {
     const parsed = new URL(raw, window.location.origin);
     return (
@@ -153,20 +169,77 @@ function isSameOriginURL(value) {
   }
 }
 
-function sanitizeStyleText(text) {
-  return String(text || "")
+function decodeCSSEscapes(input) {
+  return String(input || "")
+    .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return "";
+      try {
+        return String.fromCodePoint(code);
+      } catch {
+        return "";
+      }
+    })
+    .replace(/\\([^\r\n\f])/g, "$1");
+}
+
+function normalizeCSSForScan(text) {
+  const withoutComments = String(text || "").replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
+  return decodeCSSEscapes(withoutComments);
+}
+
+function stripDangerousCSSConstructs(css) {
+  return String(css || "")
     .replace(/@import[^;]*(?:;|$)/gi, "")
-    .replace(/url\s*\([^)]*\)/gi, "");
+    .replace(/url\s*\([^)]*\)/gi, "")
+    .replace(/expression\s*\([^)]*\)/gi, "");
+}
+
+function sanitizeStyleText(text) {
+  // Strip closed comments first so /*x*/ cannot split url( or @import tokens.
+  let result = String(text || "").replace(/\/\*[\s\S]*?\*\//g, "");
+  result = stripDangerousCSSConstructs(result);
+  // If CSS escapes/unclosed comments still reconstruct dangerous directives,
+  // normalize and strip on the decoded form as well.
+  const normalized = normalizeCSSForScan(result);
+  if (
+    /@import|url\s*\(|(?:expression|javascript|vbscript|behavior|-moz-binding)\s*[:(]/i.test(
+      normalized,
+    )
+  ) {
+    result = stripDangerousCSSConstructs(normalized);
+    if (
+      /@import|url\s*\(|(?:expression|javascript|vbscript|behavior|-moz-binding)\s*[:(]/i.test(
+        result,
+      )
+    ) {
+      return "";
+    }
+  }
+  // mXSS fixed-point loop: strip any </style breakout until stable
+  while (/<\s*\/\s*style/i.test(result)) {
+    result = result.replace(/<\s*\/\s*style/gi, "");
+  }
+  if (/<\s*\/\s*style/i.test(normalizeCSSForScan(result))) {
+    return "";
+  }
+  return result;
 }
 
 function sanitizeStyleValue(value) {
-  const lower = String(value || "").toLowerCase();
-  if (/[<]/.test(value)) return "";
-  if (/(?:expression|javascript|vbscript|behavior|@import)\s*\(/i.test(value))
+  const scanned = normalizeCSSForScan(value);
+  if (/[<>]/.test(scanned)) return "";
+  if (
+    /(?:expression|javascript|vbscript|behavior|-moz-binding)\s*[:(]/i.test(
+      scanned,
+    )
+  ) {
     return "";
+  }
+  if (/@import/i.test(scanned)) return "";
   // Inline style values must not carry any url() load; background images can
   // use <img> elements that go through the attribute sanitizer instead.
-  if (/url\s*\(/i.test(value)) return "";
+  if (/url\s*\(/i.test(scanned)) return "";
   return value;
 }
 
@@ -188,9 +261,10 @@ function cleanAttributes(
     }
     if (DANGEROUS_ATTRS.has(name)) {
       const allowed =
-        name === "id" &&
-        (allowReportAttrs ||
-          (node.tagName === "SCRIPT" && SCRIPT_ID_ALLOWLIST.has(value)));
+        (name === "id" &&
+          (allowReportAttrs ||
+            (node.tagName === "SCRIPT" && SCRIPT_ID_ALLOWLIST.has(value)))) ||
+        (name === "content" && allowReportAttrs && node.tagName === "META");
       if (!allowed) {
         node.removeAttribute(attr.name);
       }
@@ -228,7 +302,16 @@ function cleanAttributes(
       continue;
     }
     if (name === "class") {
-      const safe = sanitizeClassList(value);
+      let safe = sanitizeClassList(value);
+      if (allowMarkdownClasses && !allowReportAttrs) {
+        safe =
+          node.tagName === "CODE"
+            ? safe
+                .split(/\s+/)
+                .filter((cls) => /^language-[A-Za-z0-9_-]+$/.test(cls))
+                .join(" ")
+            : "";
+      }
       if (
         !safe ||
         (!allowMarkdownClasses && !allowReportAttrs && node.tagName !== "BODY")
@@ -239,16 +322,39 @@ function cleanAttributes(
       }
       continue;
     }
-    if (
-      name === "target" ||
-      name === "rel" ||
-      name === "charset" ||
-      name === "name"
-    ) {
+    if (name === "name") {
+      // Allow name only on form elements and standard <meta> metadata in report mode
+      const FORM_ELEMENTS = new Set(["FORM", "INPUT", "SELECT", "TEXTAREA", "BUTTON"]);
+      const SAFE_META_NAMES = new Set(["viewport", "description", "author", "keywords"]);
+      if (
+        allowReportAttrs &&
+        (FORM_ELEMENTS.has(node.tagName) ||
+          (node.tagName === "META" &&
+            SAFE_META_NAMES.has(String(value).trim().toLowerCase())))
+      ) {
+        continue;
+      }
+      node.removeAttribute(attr.name);
+      continue;
+    }
+    if (name === "rel" && node.tagName === "LINK") {
+      // Only allow rel="stylesheet" on <link> tags; reject prefetch/preload/preconnect etc.
+      if (String(value).trim().toLowerCase() !== "stylesheet") {
+        node.removeAttribute(attr.name);
+      }
+      continue;
+    }
+    if (name === "target" && node.tagName === "A") {
+      continue;
+    }
+    if (name === "rel" && node.tagName === "A") {
+      continue;
+    }
+    if (name === "charset" && node.tagName === "META") {
       continue;
     }
     if (name.startsWith("data-")) {
-      if (allowReportAttrs) continue;
+      if (allowReportAttrs && REPORT_ALLOWED_DATA_ATTRS.has(name)) continue;
       node.removeAttribute(attr.name);
       continue;
     }
@@ -350,6 +456,16 @@ export function sanitizeReportHTML(html) {
     removeTags: REPORT_REMOVE_TAGS,
     allowChartStyle: true,
     allowReportAttrs: true,
+  });
+
+  doc.querySelectorAll("link").forEach((node) => {
+    const rel = String(node.getAttribute("rel") || "")
+      .trim()
+      .toLowerCase();
+    const href = String(node.getAttribute("href") || "").trim();
+    if (rel !== "stylesheet" || !href) {
+      node.remove();
+    }
   });
 
   doc.querySelectorAll("script").forEach((node) => {

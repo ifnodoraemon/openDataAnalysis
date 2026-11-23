@@ -15,6 +15,7 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/ifnodoraemon/openDataAnalysis/data"
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
+	"github.com/ifnodoraemon/openDataAnalysis/repository"
 	"github.com/ifnodoraemon/openDataAnalysis/service"
 	"github.com/ifnodoraemon/openDataAnalysis/session"
 )
@@ -23,6 +24,9 @@ func SessionSourcesHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	sessionID := chi.URLParam(r, "sessionID")
@@ -51,6 +55,9 @@ func DeleteSessionSourceHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	sessionID := chi.URLParam(r, "sessionID")
@@ -107,6 +114,9 @@ func SemanticProfileDetailHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	profileID := chi.URLParam(r, "profileID")
 
 	profile, confirmations, err := sourceService.GetProfileDetail(r.Context(), profileID)
@@ -129,21 +139,72 @@ func SemanticProfileDetailHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "获取可复用数据源资产失败", http.StatusInternalServerError)
 		return
 	}
+	matchedAssets, matchErr := sourceService.MatchSemanticAssetsForProfile(r.Context(), identity.WorkspaceID, profile)
+	if matchErr != nil {
+		http.Error(w, "匹配可复用数据源资产失败", http.StatusInternalServerError)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"profile_id":          profile.ID,
-		"session_id":          profile.SessionID,
-		"source_id":           profile.SourceID,
-		"snapshot_id":         profile.SnapshotID,
-		"analysis_table_name": profile.AnalysisTableName,
-		"schema_signature":    profile.SchemaSignature,
-		"profile_status":      string(profile.ProfileStatus),
-		"profile_json":        json.RawMessage(profile.ProfileJSON),
-		"confirmations":       confirmations,
-		"semantic_assets":     assets,
-		"created_at":          profile.CreatedAt,
-		"updated_at":          profile.UpdatedAt,
+		"profile_id":              profile.ID,
+		"session_id":              profile.SessionID,
+		"source_id":               profile.SourceID,
+		"snapshot_id":             profile.SnapshotID,
+		"analysis_table_name":     profile.AnalysisTableName,
+		"schema_signature":        profile.SchemaSignature,
+		"profile_status":          string(profile.ProfileStatus),
+		"profile_json":            json.RawMessage(profile.ProfileJSON),
+		"confirmations":           confirmations,
+		"semantic_assets":         assets,
+		"matched_semantic_assets": matchedAssets,
+		"created_at":              profile.CreatedAt,
+		"updated_at":              profile.UpdatedAt,
 	})
+}
+
+func ListSemanticAssetsHandler(w http.ResponseWriter, r *http.Request) {
+	identity, ok := auth.FromContext(r.Context())
+	if !ok || identity.UserID == "" {
+		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
+	assets, err := sourceService.ListWorkspaceSemanticAssets(r.Context(), identity.WorkspaceID)
+	if err != nil {
+		writeHandlerError(w, http.StatusInternalServerError, "获取工作区语义资产失败", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"assets": assets,
+	})
+}
+
+func DeleteSemanticAssetHandler(w http.ResponseWriter, r *http.Request) {
+	identity, ok := auth.FromContext(r.Context())
+	if !ok || identity.UserID == "" {
+		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
+	assetID := chi.URLParam(r, "assetID")
+	if assetID == "" || strings.TrimSpace(assetID) != assetID {
+		http.Error(w, "asset_id 无效", http.StatusBadRequest)
+		return
+	}
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	err := sourceService.DeleteWorkspaceSemanticAsset(r.Context(), identity.WorkspaceID, sessionID, identity.UserID, assetID)
+	if writeRepoLookupError(w, err, "语义资产不存在") {
+		return
+	}
+	if err != nil {
+		writeHandlerError(w, http.StatusInternalServerError, "删除语义资产失败", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type ConfirmProfileRequest struct {
@@ -156,6 +217,9 @@ func ConfirmProfileHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	profileID := chi.URLParam(r, "profileID")
@@ -235,12 +299,19 @@ func ListDataSourcesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 
+	// Session-scoped uploads stay invisible here: this endpoint backs the
+	// workspace-level data source list, which only exposes shared connection
+	// sources and legacy workspace uploads.
 	sources, err := dataSourceRepo.ListByWorkspace(r.Context(), identity.WorkspaceID)
 	if err != nil {
 		http.Error(w, "获取数据源列表失败", http.StatusInternalServerError)
 		return
 	}
+	sources = repository.WorkspaceScopedSources(sources)
 
 	var result []map[string]interface{}
 	for _, ds := range sources {
@@ -261,6 +332,9 @@ func ListDataSourceTypesHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	if sourceConnectors == nil {
@@ -305,6 +379,9 @@ func CreateDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 
@@ -371,6 +448,9 @@ func UpdateDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 
@@ -470,6 +550,9 @@ func DeleteDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 
 	ds, err := dataSourceRepo.GetByID(r.Context(), sourceID)
 	if writeRepoLookupError(w, err, "数据源不存在") {
@@ -511,6 +594,9 @@ func TestDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	ds, err := dataSourceRepo.GetByID(r.Context(), sourceID)
@@ -566,6 +652,9 @@ func CatalogDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	ds, err := dataSourceRepo.GetByID(r.Context(), sourceID)
 	if writeRepoLookupError(w, err, "数据源不存在") {
 		return
@@ -591,6 +680,85 @@ func CatalogDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type DiscoverDataSourceRequest struct {
+	SourceID   string          `json:"source_id"`
+	SourceType string          `json:"source_type"`
+	Config     json.RawMessage `json:"config"`
+	Credential json.RawMessage `json:"credential"`
+}
+
+func DiscoverDataSourceObjectsHandler(w http.ResponseWriter, r *http.Request) {
+	identity, ok := auth.FromContext(r.Context())
+	if !ok || identity.UserID == "" {
+		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
+
+	var req DiscoverDataSourceRequest
+	if err := decodeRequestJSON(r, &req); err != nil {
+		http.Error(w, "请求体无效", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.SourceID) != req.SourceID || strings.TrimSpace(req.SourceType) != req.SourceType {
+		http.Error(w, "source_id 和 source_type 必须保持原值", http.StatusBadRequest)
+		return
+	}
+
+	configProvided := len(req.Config) > 0
+	credentialProvided := len(req.Credential) > 0
+	if (configProvided && string(req.Config) == "null") || (credentialProvided && string(req.Credential) == "null") {
+		http.Error(w, "config 或 credential 不能传 null", http.StatusBadRequest)
+		return
+	}
+
+	var existing *domain.SourceConfig
+	sourceType := domain.SourceType(req.SourceType)
+	if req.SourceID != "" {
+		ds, err := dataSourceRepo.GetByID(r.Context(), req.SourceID)
+		if writeRepoLookupError(w, err, "数据源不存在") {
+			return
+		}
+		if ds.WorkspaceID != identity.WorkspaceID {
+			http.Error(w, "数据源不存在", http.StatusNotFound)
+			return
+		}
+		if sourceType == "" {
+			sourceType = ds.SourceType
+		}
+		existing, err = sourceConfigRepo.GetBySourceID(r.Context(), req.SourceID)
+		if err != nil {
+			http.Error(w, "数据源配置不存在", http.StatusNotFound)
+			return
+		}
+	}
+	if sourceType == "" || sourceType == domain.SourceTypeFileUpload {
+		http.Error(w, "不支持探测该数据源类型", http.StatusBadRequest)
+		return
+	}
+
+	objects, err := sourceService.DiscoverUpstreamObjects(r.Context(), sourceType, service.SourceConfigRequest{
+		SourceID:           req.SourceID,
+		RawConfig:          req.Config,
+		ConfigProvided:     configProvided,
+		RawCredential:      req.Credential,
+		CredentialProvided: credentialProvided,
+		Existing:           existing,
+		RequireCredential:  existing == nil,
+		AuthSecret:         config.Cfg.AuthSecret,
+	})
+	if err != nil {
+		writeHandlerError(w, http.StatusBadRequest, "探测库表失败，请检查地址、端口、账号与传输安全设置", err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"objects": objects,
+	})
+}
+
 type ImportRequest struct {
 	SessionID  string `json:"session_id"`
 	SchemaName string `json:"schema_name"`
@@ -603,6 +771,9 @@ func ImportDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	identity, ok := auth.FromContext(r.Context())
 	if !ok || identity.UserID == "" {
 		http.Error(w, "未登录", http.StatusUnauthorized)
+		return
+	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
 		return
 	}
 	ds, err := dataSourceRepo.GetByID(r.Context(), sourceID)
@@ -635,6 +806,15 @@ func ImportDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 	// req.Worksheet passes through verbatim: sheet names may legitimately
 	// begin or end with a space, and the ingester matches the raw value
 	// against the real sheet list.
+
+	storedSession, sessLookupErr := sessionRepo.GetByID(r.Context(), req.SessionID)
+	if writeRepoLookupError(w, sessLookupErr, "会话不存在") {
+		return
+	}
+	if storedSession.UserID != identity.UserID || storedSession.WorkspaceID != identity.WorkspaceID {
+		http.Error(w, "会话不属于当前工作空间", http.StatusForbidden)
+		return
+	}
 
 	sess, _, sessErr := sessionManager.GetOrCreate(r.Context(), req.SessionID, identity.WorkspaceID, identity.UserID)
 	if sessErr != nil {

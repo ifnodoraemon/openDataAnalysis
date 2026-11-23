@@ -16,12 +16,10 @@ const liveQueryMaxRows = 201
 
 func init() {
 	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		return &ListTablesTool{Ingester: ctx.Ingester, QueryLocker: ctx.QueryLocker, LiveTables: ctx.LiveTablesProvider}
-	})
-	RegisterGlobalTool(func(ctx ToolContext) Tool {
-		return &DescribeDataTool{
+		return &InspectSchemaTool{
 			Ingester:     ctx.Ingester,
 			QueryLocker:  ctx.QueryLocker,
+			LiveTables:   ctx.LiveTablesProvider,
 			LiveDescribe: ctx.LiveTableDescribeProvider,
 		}
 	})
@@ -30,58 +28,115 @@ func init() {
 	})
 }
 
-// ListTablesTool 列出所有已导入的表
-type ListTablesTool struct {
-	Ingester    *data.Ingester
-	QueryLocker QueryLocker
-	LiveTables  LiveTablesProvider
-	childCtx    context.Context
+// InspectSchemaTool reads one schema resource through two explicit views:
+// view=tables lists queryable tables and view=table describes one of them. Both
+// views share the same local/live source routing, so they are one tool with an
+// enum instead of two near-identical tools.
+type InspectSchemaTool struct {
+	Ingester     *data.Ingester
+	QueryLocker  QueryLocker
+	LiveTables   LiveTablesProvider
+	LiveDescribe LiveTableDescribeProvider
+	childCtx     context.Context
 }
 
-func (t *ListTablesTool) SetExecutionContext(ctx context.Context) { t.childCtx = ctx }
+type inspectSchemaParams struct {
+	View       string `json:"view"`
+	SourceID   string `json:"source_id"`
+	TableName  string `json:"table_name"`
+	SampleRows *int   `json:"sample_rows"`
+	SchemaName string `json:"schema_name"`
+}
 
-func (t *ListTablesTool) Name() string { return "data_list_tables" }
-func (t *ListTablesTool) Capability() ToolCapability {
+func (t *InspectSchemaTool) SetExecutionContext(ctx context.Context) { t.childCtx = ctx }
+
+func (t *InspectSchemaTool) CloneForRun() Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.childCtx = nil
+	return &clone
+}
+
+func (t *InspectSchemaTool) Name() string { return "data_inspect_schema" }
+func (t *InspectSchemaTool) Capability() ToolCapability {
 	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
 }
-func (t *ListTablesTool) Description() string {
-	return "List queryable tables. With no source_id, returns tables in the session-local SQLite database (imported files). With source_id, returns the objects of that live-bound database source with schema-qualified names, engine row-count estimates, and the upstream dialect. Does not modify any state. Failure conditions: database not initialized, or source_id is not a live-bound session source."
+func (t *InspectSchemaTool) Description() string {
+	return "Read schema facts for queryable tables; view selects the output. view=tables lists tables: session-local SQLite tables by default, or the objects of a live-bound source when source_id is given (schema-qualified names, engine row-count estimates, upstream dialect). view=table describes one table and requires table_name and sample_rows. Session-local tables return exact statistics when sample_rows is 0 and a bounded structural sample when it is positive. Live-bound objects return upstream catalog columns plus an engine row-count estimate; a positive sample_rows fetches a bounded upstream sample while 0 skips the upstream query. Does not assign meaning to fields, apply confirmation patches, or select an interpretation."
 }
-func (t *ListTablesTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"source_id":{"type":"string","description":"Optional live database source ID; omit it to list session-local SQLite tables"}},"required":[]}`)
+func (t *InspectSchemaTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"view": {"type": "string", "enum": ["tables", "table"], "description": "tables lists queryable tables; table describes one table."},
+			"source_id": {"type": "string", "description": "Optional live database source ID; omit it to read the session-local SQLite database."},
+			"table_name": {"type": "string", "description": "Required for view=table: exact table name."},
+			"sample_rows": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "Required for view=table: explicit structural-statistics sample bound; 0 means exact full-table statistics for session-local tables and no upstream sample for live sources."},
+			"schema_name": {"type": "string", "description": "Required with source_id for view=table: the upstream schema (database) of the object."}
+		},
+		"required": ["view"]
+	}`)
 }
 
-func (t *ListTablesTool) Execute(args json.RawMessage) (string, error) {
-	var params struct {
-		SourceID string `json:"source_id"`
-	}
+func (t *InspectSchemaTool) Execute(args json.RawMessage) (string, error) {
+	var params inspectSchemaParams
 	if err := decodeToolArgs(args, &params); err != nil {
 		return "", fmt.Errorf("failed to parse parameters: %w", err)
 	}
-	if strings.TrimSpace(params.SourceID) != "" {
-		return t.executeLive(params.SourceID)
+	switch params.View {
+	case "tables":
+		if strings.TrimSpace(params.TableName) != "" || params.SampleRows != nil || strings.TrimSpace(params.SchemaName) != "" {
+			return toolFailure("data_inspect_schema", "invalid_view_arguments", "view=tables accepts only source_id", map[string]interface{}{
+				"view": params.View,
+			}), nil
+		}
+		if strings.TrimSpace(params.SourceID) != "" {
+			return t.listLive(params.SourceID)
+		}
+		return t.listLocal()
+	case "table":
+		if strings.TrimSpace(params.TableName) == "" {
+			return toolFailure("data_inspect_schema", "invalid_view_arguments", "view=table requires table_name", map[string]interface{}{
+				"view": params.View,
+			}), nil
+		}
+		if params.SampleRows == nil || *params.SampleRows < 0 || *params.SampleRows > 10000 {
+			return toolFailure("data_inspect_schema", "invalid_sample_rows", "sample_rows must be explicitly set between 0 and 10000", map[string]interface{}{
+				"sample_rows": params.SampleRows,
+			}), nil
+		}
+		if strings.TrimSpace(params.SourceID) != "" {
+			return t.describeLive(params)
+		}
+		return t.describeLocal(params.TableName, *params.SampleRows)
+	default:
+		return toolFailure("data_inspect_schema", "invalid_view", "view must be tables or table", map[string]interface{}{
+			"view": params.View,
+		}), nil
 	}
-	return t.executeLocal()
 }
 
-func (t *ListTablesTool) toolContext() (context.Context, error) {
+func (t *InspectSchemaTool) toolContext() (context.Context, error) {
 	if t.childCtx != nil {
 		return t.childCtx, nil
 	}
 	return nil, fmt.Errorf("execution context is not initialized for this tool call")
 }
 
-func (t *ListTablesTool) executeLive(sourceID string) (string, error) {
+func (t *InspectSchemaTool) listLive(sourceID string) (string, error) {
 	if t.LiveTables == nil {
-		return toolFailure("data_list_tables", "live_unavailable", "live table listing is not configured for this session", map[string]interface{}{"source_id": sourceID}), nil
+		return toolFailure("data_inspect_schema", "live_unavailable", "live table listing is not configured for this session", map[string]interface{}{"source_id": sourceID}), nil
 	}
 	ctx, ctxErr := t.toolContext()
 	if ctxErr != nil {
-		return toolFailure("data_list_tables", "execution_context_missing", ctxErr.Error(), map[string]interface{}{"source_id": sourceID}), nil
+		return toolFailure("data_inspect_schema", "execution_context_missing", ctxErr.Error(), map[string]interface{}{"source_id": sourceID}), nil
 	}
 	facts, err := t.LiveTables(ctx, sourceID)
 	if err != nil {
-		return toolFailure("data_list_tables", "live_table_list_failed", "failed to list live source tables", map[string]interface{}{
+		return toolFailure("data_inspect_schema", "live_table_list_failed", "failed to list live source tables", map[string]interface{}{
 			"source_id": sourceID,
 			"detail":    err.Error(),
 		}), nil
@@ -101,6 +156,7 @@ func (t *ListTablesTool) executeLive(sourceID string) (string, error) {
 		})
 	}
 	payload := map[string]interface{}{
+		"view":        "tables",
 		"source_id":   sourceID,
 		"scope":       "live_source",
 		"table_count": len(tables),
@@ -108,10 +164,10 @@ func (t *ListTablesTool) executeLive(sourceID string) (string, error) {
 		"empty":       len(tables) == 0,
 		"ui_summary":  fmt.Sprintf("数据源 %s 当前绑定 %d 个实时对象。", sourceID, len(tables)),
 	}
-	return toolSuccess("data_list_tables", payload), nil
+	return toolSuccess("data_inspect_schema", payload), nil
 }
 
-func (t *ListTablesTool) executeLocal() (string, error) {
+func (t *InspectSchemaTool) listLocal() (string, error) {
 	if t.Ingester == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
@@ -143,7 +199,8 @@ func (t *ListTablesTool) executeLocal() (string, error) {
 	}
 
 	if len(tables) == 0 {
-		return toolSuccess("data_list_tables", map[string]interface{}{
+		return toolSuccess("data_inspect_schema", map[string]interface{}{
+			"view":        "tables",
 			"scope":       "session_local",
 			"table_count": 0,
 			"tables":      []string{},
@@ -152,7 +209,8 @@ func (t *ListTablesTool) executeLocal() (string, error) {
 		}), nil
 	}
 
-	return toolSuccess("data_list_tables", map[string]interface{}{
+	return toolSuccess("data_inspect_schema", map[string]interface{}{
+		"view":        "tables",
 		"scope":       "session_local",
 		"table_count": len(tables),
 		"tables":      tables,
@@ -161,74 +219,12 @@ func (t *ListTablesTool) executeLocal() (string, error) {
 	}), nil
 }
 
-// DescribeDataTool 获取数据 Schema 和统计摘要
-type DescribeDataTool struct {
-	Ingester     *data.Ingester
-	QueryLocker  QueryLocker
-	LiveDescribe LiveTableDescribeProvider
-	childCtx     context.Context
-}
-
-func (t *DescribeDataTool) SetExecutionContext(ctx context.Context) { t.childCtx = ctx }
-
-func (t *DescribeDataTool) Name() string { return "data_describe_table" }
-func (t *DescribeDataTool) Capability() ToolCapability {
-	return ToolCapability{Mode: "observe", RuntimeEnabled: true, Delegable: true}
-}
-func (t *DescribeDataTool) Description() string {
-	return "Return observed schema facts for a specified table. With no source_id, reads the session-local SQLite database: sample_rows is explicit, 0 requests exact statistics and a positive value requests a bounded structural sample. With source_id, reads a live-bound database object: columns come from the upstream catalog (structural facts only, no computed statistics), row_count_estimate is an engine estimate, and a positive sample_rows fetches a bounded upstream sample while 0 skips the upstream query. Does not assign meaning to fields, apply confirmation patches, or select an interpretation."
-}
-func (t *DescribeDataTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{
-		"type": "object",
-		"additionalProperties": false,
-		"properties": {
-			"table_name": {"type": "string", "description": "Exact table name"},
-			"sample_rows": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "Explicit structural-statistics sample bound; 0 means exact full-table statistics for session-local tables and no upstream sample for live sources"},
-			"source_id": {"type": "string", "description": "Optional live database source ID; omit it to describe a session-local SQLite table"},
-			"schema_name": {"type": "string", "description": "Required with source_id: the upstream schema (database) of the object"}
-		},
-		"required": ["table_name", "sample_rows"]
-	}`)
-}
-
-func (t *DescribeDataTool) Execute(args json.RawMessage) (string, error) {
-	var params struct {
-		TableName  string `json:"table_name"`
-		SampleRows *int   `json:"sample_rows"`
-		SourceID   string `json:"source_id"`
-		SchemaName string `json:"schema_name"`
-	}
-	if err := decodeToolArgs(args, &params); err != nil {
-		return "", fmt.Errorf("failed to parse parameters: %w", err)
-	}
-	if params.SampleRows == nil || *params.SampleRows < 0 || *params.SampleRows > 10000 {
-		return toolFailure("data_describe_table", "invalid_sample_rows", "sample_rows must be explicitly set between 0 and 10000", map[string]interface{}{"sample_rows": params.SampleRows}), nil
-	}
-	if strings.TrimSpace(params.SourceID) != "" {
-		return t.executeLive(params)
-	}
-	return t.executeLocal(params.TableName, *params.SampleRows)
-}
-
-func (t *DescribeDataTool) toolContext() (context.Context, error) {
-	if t.childCtx != nil {
-		return t.childCtx, nil
-	}
-	return nil, fmt.Errorf("execution context is not initialized for this tool call")
-}
-
-func (t *DescribeDataTool) executeLive(params struct {
-	TableName  string `json:"table_name"`
-	SampleRows *int   `json:"sample_rows"`
-	SourceID   string `json:"source_id"`
-	SchemaName string `json:"schema_name"`
-}) (string, error) {
+func (t *InspectSchemaTool) describeLive(params inspectSchemaParams) (string, error) {
 	if t.LiveDescribe == nil {
-		return toolFailure("data_describe_table", "live_unavailable", "live table description is not configured for this session", map[string]interface{}{"source_id": params.SourceID}), nil
+		return toolFailure("data_inspect_schema", "live_unavailable", "live table description is not configured for this session", map[string]interface{}{"source_id": params.SourceID}), nil
 	}
 	if strings.TrimSpace(params.SchemaName) == "" {
-		return toolFailure("data_describe_table", "invalid_schema_name", "schema_name is required when source_id is set", map[string]interface{}{
+		return toolFailure("data_inspect_schema", "invalid_schema_name", "schema_name is required when source_id is set", map[string]interface{}{
 			"source_id": params.SourceID,
 		}), nil
 	}
@@ -240,7 +236,7 @@ func (t *DescribeDataTool) executeLive(params struct {
 		return t.LiveDescribe(ctx, params.SourceID, params.SchemaName, params.TableName, *params.SampleRows)
 	}()
 	if err != nil {
-		return toolFailure("data_describe_table", "schema_lookup_failed", "failed to read live table structure", map[string]interface{}{
+		return toolFailure("data_inspect_schema", "schema_lookup_failed", "failed to read live table structure", map[string]interface{}{
 			"source_id":   params.SourceID,
 			"schema_name": params.SchemaName,
 			"table_name":  params.TableName,
@@ -255,6 +251,7 @@ func (t *DescribeDataTool) executeLive(params struct {
 		})
 	}
 	payload := map[string]interface{}{
+		"view":             "table",
 		"source_id":        description.SourceID,
 		"scope":            "live_source",
 		"schema_name":      description.Schema,
@@ -279,10 +276,10 @@ func (t *DescribeDataTool) executeLive(params struct {
 	if len(description.Warnings) > 0 {
 		payload["warnings"] = description.Warnings
 	}
-	return toolSuccess("data_describe_table", payload), nil
+	return toolSuccess("data_inspect_schema", payload), nil
 }
 
-func (t *DescribeDataTool) executeLocal(tableName string, sampleRows int) (string, error) {
+func (t *InspectSchemaTool) describeLocal(tableName string, sampleRows int) (string, error) {
 	if t.Ingester == nil {
 		return "", fmt.Errorf("database not initialized")
 	}
@@ -292,7 +289,7 @@ func (t *DescribeDataTool) executeLocal(tableName string, sampleRows int) (strin
 	}
 
 	if err := data.ValidateSQLIdent(tableName); err != nil {
-		return toolFailure("data_describe_table", "invalid_table_name", err.Error(), map[string]interface{}{
+		return toolFailure("data_inspect_schema", "invalid_table_name", err.Error(), map[string]interface{}{
 			"table_name": tableName,
 		}), nil
 	}
@@ -308,7 +305,7 @@ func (t *DescribeDataTool) executeLocal(tableName string, sampleRows int) (strin
 
 	schema, err := data.ExtractSchemaBounded(db, tableName, sampleRows)
 	if err != nil {
-		return toolFailure("data_describe_table", "schema_lookup_failed", "failed to read table structure", map[string]interface{}{
+		return toolFailure("data_inspect_schema", "schema_lookup_failed", "failed to read table structure", map[string]interface{}{
 			"table_name": tableName,
 			"detail":     err.Error(),
 		}), nil
@@ -316,6 +313,7 @@ func (t *DescribeDataTool) executeLocal(tableName string, sampleRows int) (strin
 	uiSummary := fmt.Sprintf("数据表 %s 的结构检查已完成，共 %d 列、%d 行。", schema.TableName, len(schema.Columns), schema.RowCount)
 
 	result := map[string]interface{}{
+		"view":         "table",
 		"table_name":   schema.TableName,
 		"row_count":    schema.RowCount,
 		"column_count": len(schema.Columns),
@@ -324,7 +322,7 @@ func (t *DescribeDataTool) executeLocal(tableName string, sampleRows int) (strin
 		"ui_summary":   uiSummary,
 	}
 
-	return toolSuccess("data_describe_table", result), nil
+	return toolSuccess("data_inspect_schema", result), nil
 }
 
 type QueryDataTool struct {
@@ -336,6 +334,15 @@ type QueryDataTool struct {
 }
 
 func (t *QueryDataTool) SetExecutionContext(ctx context.Context) { t.childCtx = ctx }
+
+func (t *QueryDataTool) CloneForRun() Tool {
+	if t == nil {
+		return nil
+	}
+	clone := *t
+	clone.childCtx = nil
+	return &clone
+}
 
 func (t *QueryDataTool) Name() string { return "data_query_sql" }
 func (t *QueryDataTool) Capability() ToolCapability {
@@ -419,12 +426,17 @@ func (t *QueryDataTool) executeLive(sql string, timeoutSeconds int, sourceID str
 	}
 	metrics.AnalysisResultsTotal.WithLabelValues("data_query_sql").Inc()
 	return toolSuccess("data_query_sql", map[string]interface{}{
-		"result_id":  resultID,
-		"sql":        sql,
-		"source_id":  sourceID,
-		"dialect":    liveResult.Dialect,
-		"scope":      "live_source",
-		"row_count":  len(rows),
+		"result_id":     resultID,
+		"sql":           sql,
+		"source_id":     sourceID,
+		"dialect":       liveResult.Dialect,
+		"scope":         "live_source",
+		"row_count":     len(rows),
+		"rows_returned": len(rows),
+		// The live path rejects queries that exceed this cap, so reaching the
+		// result means the rows are the complete result set.
+		"row_limit":  200,
+		"truncated":  false,
 		"columns":    columns,
 		"rows":       rows,
 		"ui_summary": fmt.Sprintf("实时查询成功，返回 %d 行。", len(rows)),
@@ -469,10 +481,14 @@ func (t *QueryDataTool) executeLocal(sql string, timeoutSeconds int) (string, er
 	}
 	metrics.AnalysisResultsTotal.WithLabelValues("data_query_sql").Inc()
 	return toolSuccess("data_query_sql", map[string]interface{}{
-		"result_id":  resultID,
-		"sql":        sql,
-		"scope":      "session_local",
-		"row_count":  len(rows),
+		"result_id":     resultID,
+		"sql":           sql,
+		"scope":         "session_local",
+		"row_count":     len(rows),
+		"rows_returned": len(rows),
+		// The session-local path has no row cap, so a successful query is a
+		// complete result by construction.
+		"truncated":  false,
 		"columns":    columns,
 		"rows":       rows,
 		"ui_summary": fmt.Sprintf("查询成功，返回 %d 行。", len(rows)),

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -115,13 +116,20 @@ func (e *Engine) pressureTokens(estimate int) int {
 // it. The leading user task is pinned: it is never part of the span, so the
 // original request survives every compaction, including the trim fallback.
 func (e *Engine) selectCompactionSpan() (span []ConversationItem, shadowed int, pinned int) {
+	return e.selectCompactionSpanWithWindow(recentContextWindow)
+}
+
+func (e *Engine) selectCompactionSpanWithWindow(keepRecent int) (span []ConversationItem, shadowed int, pinned int) {
+	if keepRecent < 1 {
+		keepRecent = 1
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	pinned = pinnedHistoryItems(e.history)
-	if len(e.history) <= recentContextWindow+pinned {
+	if len(e.history) <= keepRecent+pinned {
 		return nil, 0, pinned
 	}
-	boundary := adjustCompactionBoundary(e.history, len(e.history)-recentContextWindow)
+	boundary := adjustCompactionBoundary(e.history, len(e.history)-keepRecent)
 	if boundary <= pinned {
 		return nil, 0, pinned
 	}
@@ -156,6 +164,7 @@ func (e *Engine) applyCompaction(count int, pinned int, summary string) {
 	head := append([]ConversationItem(nil), e.history[:pinned]...)
 	tail := append([]ConversationItem(nil), e.history[pinned+count:]...)
 	e.history = append(head, tail...)
+	e.lastPromptTokens = 0
 	if strings.TrimSpace(summary) == "" {
 		// Nothing was summarized, so these items are genuinely gone.
 		e.omittedHistoryMessages += count
@@ -174,7 +183,7 @@ func formatCompactionSummary(summary string) string {
 // summarizeHistorySpan asks the model to compress the span that is about to be
 // replaced. The span is sent as ordinary history so the summarizer sees exactly
 // what the main loop saw.
-func (e *Engine) summarizeHistorySpan(ctx context.Context, span []ConversationItem) (string, error) {
+func (e *Engine) summarizeHistorySpan(ctx context.Context, emit func(RuntimeEvent), span []ConversationItem) (string, error) {
 	if len(span) == 0 {
 		return "", fmt.Errorf("nothing to summarize")
 	}
@@ -184,10 +193,19 @@ func (e *Engine) summarizeHistorySpan(ctx context.Context, span []ConversationIt
 	if previous != "" {
 		// The earlier digest is no longer in history, so fold it back into the
 		// material being summarized. Otherwise each compaction would overwrite
-		// the facts of the previous one.
+		// the facts of the previous one. Pass the raw previous summary directly
+		// instead of wrapping it again with formatCompactionSummary, which would
+		// nest the markers on each successive compaction.
+		previousContent := previous
+		if strings.Contains(previous, compactionSummaryOpen) {
+			// Already formatted; pass as-is to avoid double-wrapping.
+			previousContent = previous
+		} else {
+			previousContent = formatCompactionSummary(previous)
+		}
 		span = append([]ConversationItem{{
 			Role:    LLMRoleUser,
-			Content: formatCompactionSummary(previous),
+			Content: previousContent,
 		}}, span...)
 	}
 	bundle := &PromptBundle{
@@ -195,9 +213,17 @@ func (e *Engine) summarizeHistorySpan(ctx context.Context, span []ConversationIt
 		Task:    compactionSummaryTask,
 		History: span,
 	}
-	resp, err := e.llm.ChatWithTools(ctx, bundle, nil)
+	resp, err := e.llm.ChatWithToolsObserved(ctx, bundle, nil, func(obs LLMRequestObservation) {
+		emitLLMObservation(emit, obs)
+	})
 	if err != nil {
 		return "", err
+	}
+	if resp != nil {
+		e.mu.Lock()
+		e.promptTokens += resp.Usage.PromptTokens
+		e.completionTokens += resp.Usage.CompletionTokens
+		e.mu.Unlock()
 	}
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("summarizer returned no choices")
@@ -207,6 +233,85 @@ func (e *Engine) summarizeHistorySpan(ctx context.Context, span []ConversationIt
 		return "", fmt.Errorf("summarizer returned an empty summary")
 	}
 	return summary, nil
+}
+
+func (e *Engine) compactWithWindow(ctx context.Context, emit func(RuntimeEvent), keepRecent int, reportedPromptTokens int) bool {
+	span, shadowed, pinned := e.selectCompactionSpanWithWindow(keepRecent)
+	if shadowed <= 0 {
+		return false
+	}
+	constraints := e.mergeConstraintPins()
+	summary, summaryErr := e.summarizeHistorySpan(ctx, emit, span)
+	method := HistoryCompactionMethodSummary
+	if summaryErr != nil {
+		log.Printf("engine: history summarization failed, trimming instead: %v", summaryErr)
+		summary = ""
+		method = HistoryCompactionMethodTrim
+	}
+	if method != HistoryCompactionMethodTrim {
+		summary = formatDigestWithConstraints(summary, constraints)
+	} else if len(constraints) > 0 {
+		summary = formatDigestWithConstraints("", constraints)
+	}
+	e.applyCompaction(shadowed, pinned, summary)
+	if emit != nil {
+		emit(RuntimeEvent{
+			Type: EventHistoryCompacted,
+			Data: HistoryCompactedData{
+				Summary:       summary,
+				ShadowedItems: shadowed,
+				PinnedItems:   pinned,
+				Method:        method,
+				PromptTokens:  reportedPromptTokens,
+				ContextWindow: contextWindowTokens(),
+			},
+		})
+	}
+	return true
+}
+
+// recoverFromContextOverflow compacts older conversation aggressively after an
+// upstream context-window rejection so the step can retry cleanly.
+func (e *Engine) recoverFromContextOverflow(ctx context.Context, emit func(RuntimeEvent)) (bool, error) {
+	halfWindow := recentContextWindow / 2
+	if halfWindow < 2 {
+		halfWindow = 2
+	}
+	reportedTokens := e.pressureTokens(0)
+	for _, keepRecent := range []int{halfWindow, 2, 1} {
+		if e.compactWithWindow(ctx, emit, keepRecent, reportedTokens) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isContextWindowExceededError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"context_length_exceeded",
+		"context_window_exceeded",
+		"maximum context length",
+		"prompt is too long",
+		"exceeds the maximum number of tokens",
+		"token limit exceeded",
+		"request_too_large",
+		"exceeded model's maximum context",
+		"too many tokens",
+		"maximum token limit",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == 413 {
+		return true
+	}
+	return false
 }
 
 // prepareRequestBundle builds the next request and compacts older conversation
@@ -228,30 +333,8 @@ func (e *Engine) prepareRequestBundle(
 	pressure := e.pressureTokens(EstimatePromptTokens(bundle, toolSpecs))
 	trigger := contextCompactTriggerTokens()
 	if pressure > trigger {
-		if span, shadowed, pinned := e.selectCompactionSpan(); shadowed > 0 {
-			summary, summaryErr := e.summarizeHistorySpan(ctx, span)
-			method := HistoryCompactionMethodSummary
-			if summaryErr != nil {
-				// A failed summarization must not stall the run. The span is
-				// dropped instead, and the checkpoint records that the facts
-				// were lost rather than summarized.
-				log.Printf("engine: history summarization failed, trimming instead: %v", summaryErr)
-				summary = ""
-				method = HistoryCompactionMethodTrim
-			}
-			e.applyCompaction(shadowed, pinned, summary)
+		if e.compactWithWindow(ctx, emit, recentContextWindow, pressure) {
 			bundle = e.buildBundle(userTask, getRuntimeVars, continuationFacts, view)
-			emit(RuntimeEvent{
-				Type: EventHistoryCompacted,
-				Data: HistoryCompactedData{
-					Summary:       summary,
-					ShadowedItems: shadowed,
-					PinnedItems:   pinned,
-					Method:        method,
-					PromptTokens:  pressure,
-					ContextWindow: contextWindowTokens(),
-				},
-			})
 		}
 	}
 
@@ -294,7 +377,7 @@ func pruneToolResultForHistory(toolName, compactedResult string) string {
 	// live run and any later history rebuild resolve to the same payload.
 	if id, spillErr := spillToolResult(compactedResult); spillErr == nil {
 		pruned["full_result_id"] = id
-		pruned["full_result_retrieval"] = "state_tool_result_inspect"
+		pruned["full_result_retrieval"] = "state_inspect (resource=tool_result)"
 	} else {
 		log.Printf("engine: could not spill oversized result of %s: %v", toolName, spillErr)
 	}
@@ -303,4 +386,129 @@ func pruneToolResultForHistory(toolName, compactedResult string) string {
 		return compactedResult
 	}
 	return string(encoded)
+}
+
+// constraintMarkers are the phrases that mark an explicit user constraint. The
+// list is deliberately small: it only pins statements the user made as limits,
+// not every sentence.
+var constraintMarkers = []string{
+	"不要", "不得", "必须", "只能", "务必", "请勿", "一定要", "禁止",
+	"must ", "must not", "don't", "do not", "never ", "only ",
+}
+
+const (
+	maxPinnedConstraints   = 12
+	maxPinnedConstraintLen = 240
+)
+
+// collectConstraintSentences extracts explicit constraint statements from user
+// turns. These are preserved verbatim because a summary is lossy by nature.
+func collectConstraintSentences(items []ConversationItem) []string {
+	found := make([]string, 0, maxPinnedConstraints)
+	for _, item := range items {
+		if item.Role != LLMRoleUser {
+			continue
+		}
+		for _, sentence := range splitConstraintSentences(item.Content) {
+			if !containsConstraintMarker(sentence) {
+				continue
+			}
+			found = append(found, sentence)
+		}
+	}
+	return found
+}
+
+func splitConstraintSentences(content string) []string {
+	parts := strings.FieldsFunc(content, func(r rune) bool {
+		switch r {
+		case '\u3002', '\uff1b', ';', '\uff01', '!', '\uff1f', '?', 0x0A, 0x0D:
+			return true
+		}
+		return false
+	})
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		runes := []rune(part)
+		if len(runes) > maxPinnedConstraintLen {
+			part = string(runes[:maxPinnedConstraintLen])
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func containsConstraintMarker(sentence string) bool {
+	lower := strings.ToLower(sentence)
+	for _, marker := range constraintMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergePinnedConstraints keeps the most recent distinct constraints, so a
+// revised constraint replaces an earlier contradictory one instead of both
+// being carried forever.
+func mergePinnedConstraints(existing, found []string) []string {
+	merged := make([]string, 0, len(existing)+len(found))
+	seen := make(map[string]struct{}, len(existing)+len(found))
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+		merged = append(merged, value)
+	}
+	for _, value := range existing {
+		add(value)
+	}
+	for _, value := range found {
+		add(value)
+	}
+	if len(merged) > maxPinnedConstraints {
+		merged = merged[len(merged)-maxPinnedConstraints:]
+	}
+	return merged
+}
+
+// formatDigestWithConstraints appends the pinned constraints to a digest. When
+// the summarizer failed and produced no digest, the constraints alone still
+// keep a summary record alive, so they survive the trim path too.
+func formatDigestWithConstraints(summary string, constraints []string) string {
+	summary = strings.TrimSpace(summary)
+	if len(constraints) == 0 {
+		return summary
+	}
+	var b strings.Builder
+	if summary != "" {
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("User constraints preserved verbatim (do not drop them):")
+	for _, constraint := range constraints {
+		b.WriteString("\n- ")
+		b.WriteString(constraint)
+	}
+	return b.String()
+}
+
+// mergeConstraintPins snapshots the current history's constraints and merges
+// them into the engine's pinned set.
+func (e *Engine) mergeConstraintPins() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pinnedConstraints = mergePinnedConstraints(e.pinnedConstraints, collectConstraintSentences(e.history))
+	pins := make([]string, len(e.pinnedConstraints))
+	copy(pins, e.pinnedConstraints)
+	return pins
 }

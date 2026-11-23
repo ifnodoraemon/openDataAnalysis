@@ -209,17 +209,25 @@ func TestSSEHandlerReplaysPersistedEventsAfterLastEventID(t *testing.T) {
 	prevSessionRepo := sessionRepo
 	prevRunRepo := runRepo
 	prevMessageRepo := messageRepo
+	prevWorkspaceRepo := workspaceRepo
 	t.Cleanup(func() {
 		sessionRepo = prevSessionRepo
 		runRepo = prevRunRepo
 		messageRepo = prevMessageRepo
+		workspaceRepo = prevWorkspaceRepo
 	})
 
 	sessionRepo = sqliterepo.NewSessionRepository(store.DB)
 	runRepo = sqliterepo.NewRunRepository(store.DB)
 	messageRepo = sqliterepo.NewMessageRepository(store.DB)
+	workspaceRepo = sqliterepo.NewWorkspaceRepository(store.DB)
 
 	now := time.Now()
+	if err := workspaceRepo.AddMember(ctx, &domain.WorkspaceMember{
+		WorkspaceID: "w_1", UserID: "u_1", Role: domain.WorkspaceRoleOwner, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("add workspace member: %v", err)
+	}
 	if err := sessionRepo.Create(ctx, &domain.Session{
 		ID:          "s_sse",
 		WorkspaceID: "w_1",

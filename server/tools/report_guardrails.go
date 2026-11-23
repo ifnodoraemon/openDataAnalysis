@@ -122,19 +122,35 @@ func (s *ReportEditState) SelectionBlockMutationAllowed(block ReportBlock) bool 
 	if s == nil {
 		return true
 	}
-	if !s.SelectionMutationAllowed(block.ID, block.Content) {
-		return false
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.scopeKindLocked() != "partial_selection" {
-		return true
+
+	// Inline selection mutation check under the same lock acquisition to avoid
+	// TOCTOU: scope could change between two separate lock/unlock cycles.
+	if s.scopeKindLocked() == "partial_selection" {
+		if block.ID == "" || block.ID != s.TargetBlockID {
+			return false
+		}
+		original := s.TargetBlockContent
+		if original == "" {
+			return false
+		}
+		start, end, ok := selectionBoundsLocked(s, original)
+		if !ok {
+			return false
+		}
+		prefix := string([]rune(original)[:start])
+		suffix := string([]rune(original)[end:])
+		if !(strings.HasPrefix(block.Content, prefix) && strings.HasSuffix(block.Content, suffix)) {
+			return false
+		}
+		kindUnchanged := s.TargetBlockKind == "" || block.Kind == s.TargetBlockKind
+		return kindUnchanged &&
+			block.Title == s.TargetBlockTitle &&
+			block.ChartID == s.TargetBlockChartID &&
+			evidenceRefsEqual(block.Sources, s.TargetBlockSources)
 	}
-	kindUnchanged := s.TargetBlockKind == "" || block.Kind == s.TargetBlockKind
-	return kindUnchanged &&
-		block.Title == s.TargetBlockTitle &&
-		block.ChartID == s.TargetBlockChartID &&
-		evidenceRefsEqual(block.Sources, s.TargetBlockSources)
+	return true
 }
 
 func evidenceRefsEqual(a, b []EvidenceRef) bool {
@@ -382,11 +398,16 @@ func RenderableReportBlockCount(state *ReportState) int {
 	if state == nil {
 		return 0
 	}
+	state.RLock()
+	defer state.RUnlock()
 	return renderableReportBlockCount(state.Blocks)
 }
 
 func RenderableReportBlockCountLocked(state *ReportState) int {
-	return RenderableReportBlockCount(state)
+	if state == nil {
+		return 0
+	}
+	return renderableReportBlockCount(state.Blocks)
 }
 
 func reportFinalizeIssues(state *ReportState) []string {
@@ -528,6 +549,11 @@ func chartIDsForBlock(block ReportBlock) []string {
 }
 
 func ReportFinalizeIssuesForAgent(state *ReportState) []string {
+	if state == nil {
+		return reportFinalizeIssues(state)
+	}
+	state.RLock()
+	defer state.RUnlock()
 	return reportFinalizeIssues(state)
 }
 

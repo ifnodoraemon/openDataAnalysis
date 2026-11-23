@@ -3,14 +3,17 @@ package data
 import (
 	"database/sql"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 	_ "modernc.org/sqlite"
@@ -91,7 +94,7 @@ func (ing *Ingester) ResetDB(sessionID string) error {
 		ing.db = nil
 	}
 	dbPath := filepath.Join(ing.CacheDir, sessionID+".db")
-	if err := os.Remove(dbPath); err != nil && !os.IsNotExist(err) {
+	if err := removeSQLiteSidecars(dbPath); err != nil {
 		return fmt.Errorf("failed to delete old database: %w", err)
 	}
 	return ing.InitDB(sessionID)
@@ -570,4 +573,327 @@ func QuoteSQLiteIdentifier(name string) (string, error) {
 		return "", fmt.Errorf("SQLite identifier contains NUL byte")
 	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`, nil
+}
+
+const probePreviewRowLimit = 3
+
+// WorksheetPreview describes a lightweight header and sample preview of a single worksheet.
+type WorksheetPreview struct {
+	Name        string     `json:"name"`
+	Columns     []string   `json:"columns,omitempty"`
+	PreviewRows [][]string `json:"preview_rows,omitempty"`
+	RowEstimate int        `json:"row_estimate,omitempty"`
+	Error       string     `json:"error,omitempty"`
+}
+
+// FileStructureProbe summarizes lightweight structure inspection for a pending CSV or Excel upload.
+type FileStructureProbe struct {
+	Format                     string             `json:"format"`
+	SizeBytes                  int64              `json:"size_bytes,omitempty"`
+	Worksheets                 []string           `json:"worksheets,omitempty"`
+	WorksheetSelectionRequired bool               `json:"worksheet_selection_required,omitempty"`
+	WorksheetPreviews          []WorksheetPreview `json:"worksheet_previews,omitempty"`
+	PreviewRows                [][]string         `json:"preview_rows,omitempty"`
+	StructureError             string             `json:"structure_error,omitempty"`
+}
+
+// ProbeFileStructure inspects a CSV or XLSX file without importing it into SQLite.
+func ProbeFileStructure(filePath string) (*FileStructureProbe, error) {
+	ext := strings.ToLower(filepath.Ext(filePath))
+	var probe *FileStructureProbe
+	var err error
+	switch ext {
+	case ".csv":
+		probe, err = probeCSVStructure(filePath)
+	case ".xlsx":
+		probe, err = probeExcelStructure(filePath)
+	default:
+		format := strings.TrimPrefix(ext, ".")
+		if format == "" {
+			format = "unknown"
+		}
+		probe = &FileStructureProbe{
+			Format:         format,
+			StructureError: fmt.Sprintf("unsupported file format: %s", ext),
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if probe != nil {
+		if info, statErr := os.Stat(filePath); statErr == nil {
+			probe.SizeBytes = info.Size()
+		}
+	}
+	return probe, nil
+}
+
+func probeCSVStructure(filePath string) (*FileStructureProbe, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open CSV file: %w", err)
+	}
+	defer f.Close()
+
+	probe := &FileStructureProbe{Format: "csv"}
+	reader := csv.NewReader(f)
+	headers, err := reader.Read()
+	if err != nil {
+		if err == io.EOF {
+			probe.StructureError = "CSV file is empty"
+			return probe, nil
+		}
+		probe.StructureError = fmt.Sprintf("failed to read CSV headers: %v", err)
+		return probe, nil
+	}
+	if len(headers) == 0 {
+		probe.StructureError = "CSV file has no headers"
+		return probe, nil
+	}
+
+	probe.PreviewRows = [][]string{append([]string(nil), headers...)}
+	rowCount := 0
+	for len(probe.PreviewRows) <= probePreviewRowLimit {
+		record, readErr := reader.Read()
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			probe.StructureError = fmt.Sprintf("failed to read CSV row %d: %v", rowCount+2, readErr)
+			return probe, nil
+		}
+		if len(record) > len(headers) {
+			probe.StructureError = fmt.Sprintf("CSV row %d has %d fields; header has %d", rowCount+2, len(record), len(headers))
+			return probe, nil
+		}
+		probe.PreviewRows = append(probe.PreviewRows, append([]string(nil), record...))
+		rowCount++
+	}
+	if rowCount == 0 {
+		probe.StructureError = "CSV data area is empty"
+	}
+	return probe, nil
+}
+
+func probeExcelStructure(filePath string) (*FileStructureProbe, error) {
+	f, err := excelize.OpenFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open Excel file: %w", err)
+	}
+	defer f.Close()
+
+	sheets := visibleSheetNames(f)
+	probe := &FileStructureProbe{
+		Format:                     "xlsx",
+		Worksheets:                 sheets,
+		WorksheetSelectionRequired: len(sheets) > 1,
+		WorksheetPreviews:          make([]WorksheetPreview, 0, len(sheets)),
+	}
+	if len(sheets) == 0 {
+		probe.StructureError = "Excel workbook has no visible worksheets"
+		return probe, nil
+	}
+
+	for _, sheet := range sheets {
+		preview := probeWorksheet(f, sheet)
+		probe.WorksheetPreviews = append(probe.WorksheetPreviews, preview)
+	}
+	if len(sheets) == 1 && len(probe.WorksheetPreviews) == 1 {
+		only := probe.WorksheetPreviews[0]
+		probe.StructureError = only.Error
+		if len(only.Columns) > 0 {
+			rows := make([][]string, 0, 1+len(only.PreviewRows))
+			rows = append(rows, append([]string(nil), only.Columns...))
+			for _, row := range only.PreviewRows {
+				rows = append(rows, append([]string(nil), row...))
+			}
+			probe.PreviewRows = rows
+		}
+	}
+	return probe, nil
+}
+
+func probeWorksheet(f *excelize.File, sheet string) WorksheetPreview {
+	preview := WorksheetPreview{Name: sheet}
+	rows, err := f.Rows(sheet)
+	if err != nil {
+		preview.Error = fmt.Sprintf("failed to read worksheet %q: %v", sheet, err)
+		return preview
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		preview.Error = "Excel file is empty"
+		return preview
+	}
+	headers, err := rows.Columns()
+	if err != nil {
+		preview.Error = fmt.Sprintf("failed to read worksheet %q headers: %v", sheet, err)
+		return preview
+	}
+	if len(headers) == 0 {
+		preview.Error = "Excel file has no headers"
+		return preview
+	}
+	preview.Columns = append([]string(nil), headers...)
+
+	dataRows := 0
+	for rows.Next() {
+		dataRows++
+		if len(preview.PreviewRows) < probePreviewRowLimit {
+			cols, rowErr := rows.Columns()
+			if rowErr != nil {
+				preview.Error = fmt.Sprintf("failed to read worksheet %q row %d: %v", sheet, dataRows+1, rowErr)
+				break
+			}
+			if len(cols) > len(headers) {
+				preview.Error = fmt.Sprintf("Excel row %d has %d cells; header has %d", dataRows+1, len(cols), len(headers))
+				break
+			}
+			preview.PreviewRows = append(preview.PreviewRows, append([]string(nil), cols...))
+		}
+	}
+	preview.RowEstimate = dataRows
+	if preview.Error == "" && dataRows == 0 {
+		preview.Error = "Excel data area is empty"
+	}
+	return preview
+}
+
+// ImportRowsAs materializes structured tabular rows into SQLite under the exact requested table name.
+func (ing *Ingester) ImportRowsAs(requestedTableName string, columns []string, rows []map[string]interface{}) (tableName string, err error) {
+	if ing == nil || ing.db == nil {
+		return "", fmt.Errorf("analysis database is not initialized")
+	}
+	if err := ValidateSQLIdent(requestedTableName); err != nil {
+		return "", fmt.Errorf("invalid exact table name: %w", err)
+	}
+	if len(columns) == 0 {
+		return "", &StructureError{Detail: "tabular result has no columns"}
+	}
+
+	colTypes := inferImportedRowColumnTypes(columns, rows)
+	if err := ing.createTableTyped(requestedTableName, columns, colTypes); err != nil {
+		return "", err
+	}
+
+	success := false
+	defer func() {
+		if !success {
+			if _, dropErr := ing.db.Exec(fmt.Sprintf("DROP TABLE IF EXISTS \"%s\"", requestedTableName)); dropErr != nil && err != nil {
+				err = fmt.Errorf("%w; additionally failed to drop incomplete table %s: %v", err, requestedTableName, dropErr)
+			}
+		}
+	}()
+
+	const batchSize = 5000
+	batch := make([][]interface{}, 0, batchSize)
+	for _, row := range rows {
+		vals := make([]interface{}, len(columns))
+		for i, col := range columns {
+			if row != nil {
+				vals[i] = normalizeSQLiteValue(row[col])
+			}
+		}
+		batch = append(batch, vals)
+		if len(batch) >= batchSize {
+			if insertErr := ing.insertBatchValues(requestedTableName, columns, batch); insertErr != nil {
+				return "", insertErr
+			}
+			batch = batch[:0]
+		}
+	}
+	if len(batch) > 0 {
+		if insertErr := ing.insertBatchValues(requestedTableName, columns, batch); insertErr != nil {
+			return "", insertErr
+		}
+	}
+
+	success = true
+	return requestedTableName, nil
+}
+
+func inferImportedRowColumnTypes(columns []string, rows []map[string]interface{}) []ColumnType {
+	n := len(columns)
+	sawInt := make([]bool, n)
+	sawFloat := make([]bool, n)
+	sawString := make([]bool, n)
+	sawOther := make([]bool, n)
+
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		for i, col := range columns {
+			if sawOther[i] {
+				continue
+			}
+			val := normalizeSQLiteValue(row[col])
+			switch val.(type) {
+			case nil:
+			case int, int64:
+				sawInt[i] = true
+			case float64:
+				sawFloat[i] = true
+			case string:
+				sawString[i] = true
+			default:
+				sawOther[i] = true
+			}
+		}
+	}
+
+	colTypes := make([]ColumnType, n)
+	for i := 0; i < n; i++ {
+		switch {
+		case sawOther[i]:
+			colTypes[i] = TypePreserve
+		case sawString[i] && !sawInt[i] && !sawFloat[i]:
+			colTypes[i] = TypeText
+		case !sawString[i] && sawFloat[i]:
+			colTypes[i] = TypeReal
+		case !sawString[i] && sawInt[i]:
+			colTypes[i] = TypeInteger
+		default:
+			colTypes[i] = TypePreserve
+		}
+	}
+	return colTypes
+}
+
+func normalizeSQLiteValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case nil, string, int, int64, float64, bool, []byte:
+		return v
+	case int32:
+		return int64(v)
+	case uint64:
+		if v <= math.MaxInt64 {
+			return int64(v)
+		}
+		return strconv.FormatUint(v, 10)
+	case float32:
+		return float64(v)
+	case time.Time:
+		if v.Hour() == 0 && v.Minute() == 0 && v.Second() == 0 && v.Nanosecond() == 0 {
+			return v.Format("2006-01-02")
+		}
+		return v.UTC().Format(time.RFC3339)
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i
+		}
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+		return v.String()
+	case fmt.Stringer:
+		return v.String()
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprint(v)
+		}
+		return string(encoded)
+	}
 }

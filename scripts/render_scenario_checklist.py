@@ -49,6 +49,15 @@ def render_one(folder: Path, data: dict) -> str:
     lines.append(f"- 允许终态: `{acceptance.get('terminal_types', [])}`")
     if 'report_finalized' in acceptance:
         lines.append(f"- 报告已最终交付: `{acceptance.get('report_finalized')}`")
+    # Ambiguous scenarios accept both "ask" and "state an assumption"; the
+    # answer list proves the ask-then-resume path is exercised.
+    answers = data.get('answers', []) or []
+    if acceptance.get('resume_if_asked') is True:
+        lines.append('- 允许提问后继续: `True`')
+    if answers:
+        lines.append('- 提问后回传的答案:')
+        for item in answers:
+            lines.append(f"  - {item}")
     req_tools = acceptance.get('required_tool_calls', []) or []
     req_codes = acceptance.get('required_tool_result_codes', []) or []
     if req_tools:

@@ -181,6 +181,21 @@ func TestDeleteSessionResourcesRemovesRuntimeStateAndArtifacts(t *testing.T) {
 	if err := fileRepo.AttachFilesToSession(ctx, "s_1", []string{"f_source"}); err != nil {
 		t.Fatalf("attach source file: %v", err)
 	}
+	dsRepo := sqliterepo.NewDataSourceRepository(store.DB)
+	if err := dsRepo.Create(ctx, &domain.DataSource{
+		ID:          "ds_sess_file",
+		WorkspaceID: "w_1",
+		SessionID:   "s_1",
+		Name:        "source.csv",
+		SourceType:  domain.SourceTypeFileUpload,
+		Status:      domain.SourceStatusActive,
+		FileID:      ptr("f_source"),
+		CreatedBy:   "u_1",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create session file data source: %v", err)
+	}
 
 	startedAt := now
 	if err := runRepo.Create(ctx, &domain.AnalysisRun{
@@ -240,6 +255,9 @@ func TestDeleteSessionResourcesRemovesRuntimeStateAndArtifacts(t *testing.T) {
 	}
 	if _, err := fileRepo.GetByID(ctx, "f_source"); err == nil {
 		t.Fatal("expected source file to be deleted")
+	}
+	if _, err := dsRepo.GetByID(ctx, "ds_sess_file"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected session data source referencing f_source to be deleted, got %v", err)
 	}
 	if _, err := fileRepo.GetByID(ctx, "rep_r_1"); err == nil {
 		t.Fatal("expected report file to be deleted")
@@ -321,7 +339,7 @@ func TestDeleteSessionDoesNotDeleteSharedFiles(t *testing.T) {
 	}
 }
 
-func TestDeleteSessionResourcesKeepsMetadataUntilStorageCleanupSucceeds(t *testing.T) {
+func TestDeleteSessionResourcesDeletesMetadataBeforeStorageCleanup(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 
@@ -424,32 +442,20 @@ func TestDeleteSessionResourcesKeepsMetadataUntilStorageCleanupSucceeds(t *testi
 	if err != nil {
 		t.Fatalf("get session: %v", err)
 	}
-	if err := deleteSessionResources(ctx, *record); err == nil {
-		t.Fatal("expected storage deletion failure")
+	// DB metadata must be committed first; storage deletion failures after
+	// commit must only be logged and must not leave dangling DB rows or fail.
+	if err := deleteSessionResources(ctx, *record); err != nil {
+		t.Fatalf("expected deleteSessionResources to succeed even when post-commit storage cleanup fails, got %v", err)
 	}
 
-	if _, err := sessionRepo.GetByID(ctx, "s_1"); err != nil {
-		t.Fatalf("expected session metadata to remain retryable: %v", err)
+	if _, err := sessionRepo.GetByID(ctx, "s_1"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected session metadata to be deleted, got %v", err)
 	}
-	if _, err := runRepo.GetByID(ctx, "r_1"); err != nil {
-		t.Fatalf("expected run metadata to remain retryable: %v", err)
+	if _, err := runRepo.GetByID(ctx, "r_1"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("expected run metadata to be deleted, got %v", err)
 	}
 	if exists, err := baseStorage.Exists(ctx, objectKey); err != nil || !exists {
-		t.Fatalf("expected failed object deletion to remain visible, exists=%t err=%v", exists, err)
-	}
-
-	delete(flakyStorage.failKeys, objectKey)
-	if err := deleteSessionResources(ctx, *record); err != nil {
-		t.Fatalf("retry session deletion: %v", err)
-	}
-	if _, err := sessionRepo.GetByID(ctx, "s_1"); err == nil {
-		t.Fatal("expected session metadata to be deleted after successful retry")
-	}
-	if _, err := runRepo.GetByID(ctx, "r_1"); err == nil {
-		t.Fatal("expected run metadata to be deleted after successful retry")
-	}
-	if exists, err := baseStorage.Exists(ctx, objectKey); err != nil || exists {
-		t.Fatalf("expected object to be deleted after successful retry, exists=%t err=%v", exists, err)
+		t.Fatalf("expected failed storage delete to leave object untouched on error, exists=%t err=%v", exists, err)
 	}
 }
 

@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SessionRepository struct{ db *sql.DB }
+type SessionRepository struct{ db DBTX }
 
-func NewSessionRepository(db *sql.DB) *SessionRepository { return &SessionRepository{db: db} }
+func NewSessionRepository(db DBTX) *SessionRepository { return &SessionRepository{db: db} }
 func (r *SessionRepository) Create(ctx context.Context, session *domain.Session) error {
 	_, err := r.db.ExecContext(ctx, `INSERT INTO sessions (id, workspace_id, user_id, title, status, last_run_id, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, session.WorkspaceID, session.UserID, session.Title, string(session.Status), session.LastRunID, session.CreatedAt, session.UpdatedAt, session.LastSeenAt)
@@ -33,12 +33,23 @@ func (r *SessionRepository) GetByID(ctx context.Context, sessionID string) (*dom
 }
 
 func (r *SessionRepository) ListByUserWorkspace(ctx context.Context, userID, workspaceID string, limit int) ([]domain.Session, error) {
+	sessions, _, err := r.ListByUserWorkspacePaged(ctx, userID, workspaceID, limit, 0)
+	return sessions, err
+}
+
+func (r *SessionRepository) ListByUserWorkspacePaged(ctx context.Context, userID, workspaceID string, limit, offset int) ([]domain.Session, bool, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id, workspace_id, user_id, title, status, last_run_id, created_at, updated_at, last_seen_at FROM sessions WHERE user_id = ? AND workspace_id = ? ORDER BY last_seen_at DESC, created_at DESC LIMIT ?`, userID, workspaceID, limit)
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT id, workspace_id, user_id, title, status, last_run_id, created_at, updated_at, last_seen_at FROM sessions WHERE user_id = ? AND workspace_id = ? ORDER BY last_seen_at DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`, userID, workspaceID, limit+1, offset)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
@@ -48,7 +59,7 @@ func (r *SessionRepository) ListByUserWorkspace(ctx context.Context, userID, wor
 		var status string
 		var lastRun sql.NullString
 		if err := rows.Scan(&session.ID, &session.WorkspaceID, &session.UserID, &session.Title, &status, &lastRun, &session.CreatedAt, &session.UpdatedAt, &session.LastSeenAt); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		session.Status = domain.SessionStatus(status)
 		if lastRun.Valid {
@@ -56,7 +67,14 @@ func (r *SessionRepository) ListByUserWorkspace(ctx context.Context, userID, wor
 		}
 		sessions = append(sessions, session)
 	}
-	return sessions, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(sessions) > limit
+	if hasMore {
+		sessions = sessions[:limit]
+	}
+	return sessions, hasMore, nil
 }
 
 func (r *SessionRepository) ListExpired(ctx context.Context, cutoff time.Time, limit int) ([]domain.Session, error) {

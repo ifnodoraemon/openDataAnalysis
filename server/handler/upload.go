@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -45,8 +46,14 @@ func validateUploadedFile(filename, contentType string, head []byte) error {
 		return fmt.Errorf("不允许使用 %s 文件类型，仅支持 .csv 和 .xlsx", ext)
 	}
 
-	if contentType != "" && !allowedMimeTypes[contentType] {
-		return fmt.Errorf("不允许使用 MIME 类型 %s", contentType)
+	if strings.TrimSpace(contentType) != "" {
+		mediaType, _, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			return fmt.Errorf("无效的 MIME 类型 %s", contentType)
+		}
+		if !allowedMimeTypes[strings.ToLower(mediaType)] {
+			return fmt.Errorf("不允许使用 MIME 类型 %s", contentType)
+		}
 	}
 
 	if expected, ok := magicBytes[ext]; ok && len(head) >= len(expected) {
@@ -76,6 +83,9 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未登录", http.StatusUnauthorized)
 		return
 	}
+	if !requireWorkspaceMembership(w, r.Context(), identity.WorkspaceID, identity.UserID) {
+		return
+	}
 	sess, err := sessionRepo.GetByID(r.Context(), sessionID)
 	if writeRepoLookupError(w, err, "会话不存在") {
 		return
@@ -93,6 +103,11 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "解析上传请求失败", http.StatusBadRequest)
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 
 	file, fileHeader, err := r.FormFile("file")
 	if err != nil {
@@ -142,12 +157,12 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 		"message":  fmt.Sprintf("文件 %s 上传成功（%.2f MB）", uploaded.DisplayName, float64(uploaded.SizeBytes)/(1024*1024)),
 	}
 
-	source, dsErr := sourceService.EnsureFileSource(r.Context(), sess.WorkspaceID, uploaded.ID, uploaded.DisplayName, identity.UserID)
+	source, dsErr := sourceService.EnsureFileSource(r.Context(), sess.WorkspaceID, sess.ID, uploaded.ID, uploaded.DisplayName, identity.UserID)
 	if dsErr != nil {
 		log.Printf("upload: ensure source failed file_id=%s err=%v", uploaded.ID, dsErr)
 		resp["ingest_status"] = "failed"
 		resp["message"] = "文件已上传，但创建数据源失败"
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, http.StatusInternalServerError, resp)
 		return
 	}
 	resp["source_id"] = source.ID
@@ -156,7 +171,8 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 	if wsErr != nil {
 		log.Printf("upload: get session failed session_id=%s err=%v", sessionID, wsErr)
 		resp["ingest_status"] = "failed"
-		writeJSON(w, http.StatusOK, resp)
+		resp["message"] = "文件已上传，但获取会话失败"
+		writeJSON(w, http.StatusInternalServerError, resp)
 		return
 	}
 
@@ -165,7 +181,7 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 		log.Printf("upload: connector lookup failed source_id=%s err=%v", source.ID, connectorErr)
 		resp["ingest_status"] = "failed"
 		resp["message"] = "文件已上传，但导入失败"
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, http.StatusInternalServerError, resp)
 		return
 	}
 	// Keep the worksheet value verbatim: sheet names may legitimately begin
@@ -213,6 +229,8 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 		log.Printf("upload: materialize failed file_id=%s err=%v", uploaded.ID, ingestErr)
 		resp["ingest_status"] = "failed"
 		resp["message"] = "文件已上传，但导入失败"
+		writeJSON(w, http.StatusInternalServerError, resp)
+		return
 	} else {
 		resp["snapshot_id"] = ingestResult.SnapshotID
 		resp["semantic_profile_id"] = ingestResult.ProfileID

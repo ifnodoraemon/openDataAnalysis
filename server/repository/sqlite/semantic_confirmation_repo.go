@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type SemanticConfirmationRepository struct{ db *sql.DB }
+type SemanticConfirmationRepository struct{ db DBTX }
 
-func NewSemanticConfirmationRepository(db *sql.DB) *SemanticConfirmationRepository {
+func NewSemanticConfirmationRepository(db DBTX) *SemanticConfirmationRepository {
 	return &SemanticConfirmationRepository{db: db}
 }
 

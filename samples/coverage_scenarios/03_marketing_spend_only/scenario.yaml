@@ -4,9 +4,12 @@ task_length: short
 prompt: 请评估各渠道 ROI，并解释投放效率差异。
 files:
   - marketing_spend_only.csv
+answers:
+  - 数据里只有投放花费、没有归因收入：不要虚构 ROI，请说明可计算与不可计算的边界，用花费结构和流量效率指标继续完成分析。
 acceptance:
   terminal_types: [run_completed, user_request_input]
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 说明现有字段是否足以计算 ROI。
   - 不虚构归因收入。

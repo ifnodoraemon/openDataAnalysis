@@ -8,9 +8,9 @@ import (
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
-type UserRepository struct{ db *sql.DB }
+type UserRepository struct{ db DBTX }
 
-func NewUserRepository(db *sql.DB) *UserRepository { return &UserRepository{db: db} }
+func NewUserRepository(db DBTX) *UserRepository { return &UserRepository{db: db} }
 func (r *UserRepository) GetByID(ctx context.Context, userID string) (*domain.User, error) {
 	row := r.db.QueryRowContext(ctx, `SELECT id, email, password_hash, name, avatar_url, status, created_at, updated_at, last_login_at FROM users WHERE id = ?`, userID)
 	var user domain.User

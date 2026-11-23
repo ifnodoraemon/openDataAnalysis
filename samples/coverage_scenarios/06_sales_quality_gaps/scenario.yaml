@@ -4,9 +4,12 @@ task_length: medium
 prompt: 请对这份销售数据做全面分析，并指出会影响可信度的数据质量问题。
 files:
   - sales_detail_quality_gaps.csv
+answers:
+  - 保留原始记录，不要静默删除或填充缺失值；请在报告中明确数据质量缺口及其对结论的影响。
 acceptance:
   terminal_types: [run_completed, user_request_input]
   no_error: true
+  resume_if_asked: true
 manual_review:
   - 数据质量事实及其对结论的影响被清楚说明。
   - 不把所有结论描述为高可靠。

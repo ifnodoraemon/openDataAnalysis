@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 
@@ -33,6 +34,9 @@ import (
 func RebuildHistoryFromMessages(messages []domain.RunMessage) ([]ConversationItem, int, string, error) {
 	ordered := append([]domain.RunMessage(nil), messages...)
 	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].CreatedAt.Equal(ordered[j].CreatedAt) {
+			return ordered[i].ID < ordered[j].ID
+		}
 		return ordered[i].CreatedAt.Before(ordered[j].CreatedAt)
 	})
 
@@ -107,7 +111,8 @@ func (f *historyFolder) consume(msg domain.RunMessage) error {
 	case EventUserRequestInput:
 		var ask AskUserData
 		if err := jsoncontract.Decode([]byte(msg.Content), &ask); err != nil {
-			return fmt.Errorf("decode user_request_input event %s: %w", msg.ID, err)
+			log.Printf("history_rebuild: skipping corrupt user_request_input event %s: %v", msg.ID, err)
+			return nil
 		}
 		callID := strings.TrimSpace(ask.ToolCallID)
 		if callID == "" {
@@ -143,7 +148,8 @@ func (f *historyFolder) consume(msg domain.RunMessage) error {
 	case EventSystemFeedback:
 		var feedback SystemFeedbackData
 		if err := jsoncontract.Decode([]byte(msg.Content), &feedback); err != nil {
-			return fmt.Errorf("decode system_feedback event %s: %w", msg.ID, err)
+			log.Printf("history_rebuild: skipping corrupt system_feedback event %s: %v", msg.ID, err)
+			return nil
 		}
 		f.flush()
 		if strings.TrimSpace(feedback.Content) != "" {
@@ -166,7 +172,8 @@ func (f *historyFolder) consume(msg domain.RunMessage) error {
 func (f *historyFolder) applyCompactionCheckpoint(msg domain.RunMessage) error {
 	var data HistoryCompactedData
 	if err := jsoncontract.Decode([]byte(msg.Content), &data); err != nil {
-		return fmt.Errorf("decode history_compacted event %s: %w", msg.ID, err)
+		log.Printf("history_rebuild: skipping corrupt history_compacted event %s: %v", msg.ID, err)
+		return nil
 	}
 	// Compaction happens between steps, so any in-progress assistant message
 	// must be settled before the boundary is applied; otherwise the item count
@@ -188,9 +195,10 @@ func (f *historyFolder) applyCompactionCheckpoint(msg domain.RunMessage) error {
 	kept := append([]ConversationItem(nil), f.items[:pinned]...)
 	f.items = append(kept, f.items[pinned+shadowed:]...)
 
-	if data.Method == HistoryCompactionMethodSummary && strings.TrimSpace(data.Summary) != "" {
-		// The digest is delivered as a runtime-context fact, so it is carried
-		// beside history rather than replayed into it.
+	if strings.TrimSpace(data.Summary) != "" {
+		// Both summary compaction and trim-with-pinned-constraints carry a
+		// digest as a runtime-context fact beside history. Keeping this aligned
+		// with Engine.applyCompaction ensures pinned constraints survive reload.
 		f.summary = data.Summary
 		return nil
 	}
@@ -261,7 +269,18 @@ func repairToolPairing(items []ConversationItem, skipCallID string) []Conversati
 		}
 
 		answered := make(map[string]struct{}, len(item.ToolCalls))
+		expectedIDs := make(map[string]struct{}, len(item.ToolCalls))
+		for _, call := range item.ToolCalls {
+			expectedIDs[call.ID] = struct{}{}
+		}
 		for i+1 < len(items) && items[i+1].Role == LLMRoleTool {
+			nextItem := items[i+1]
+			if _, belongs := expectedIDs[nextItem.ToolCallID]; !belongs {
+				// This tool result does not belong to the current assistant's
+				// tool calls; stop consuming so it is handled as an orphan or
+				// matched to a later assistant message.
+				break
+			}
 			i++
 			answered[items[i].ToolCallID] = struct{}{}
 			repaired = append(repaired, items[i])

@@ -28,7 +28,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestListTablesToolReturnsStructuredEmptyState(t *testing.T) {
+func TestInspectSchemaToolTablesEmptyState(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -36,8 +36,8 @@ func TestListTablesToolReturnsStructuredEmptyState(t *testing.T) {
 		t.Fatalf("init db: %v", err)
 	}
 
-	tool := &ListTablesTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"tables"}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestListTablesToolReturnsStructuredEmptyState(t *testing.T) {
 	}
 }
 
-func TestListTablesToolReturnsStructuredTableList(t *testing.T) {
+func TestInspectSchemaToolTablesListed(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -68,8 +68,8 @@ func TestListTablesToolReturnsStructuredTableList(t *testing.T) {
 		t.Fatalf("create internal metadata table: %v", err)
 	}
 
-	tool := &ListTablesTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"tables"}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestListTablesToolReturnsStructuredTableList(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolReturnsStructuredSchema(t *testing.T) {
+func TestInspectSchemaToolTableReturnsSchema(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -104,8 +104,8 @@ func TestDescribeDataToolReturnsStructuredSchema(t *testing.T) {
 		t.Fatalf("insert rows: %v", err)
 	}
 
-	tool := &DescribeDataTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"sales","sample_rows":0}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"sales","sample_rows":0}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestDescribeDataToolReturnsStructuredSchema(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolDoesNotInventMetricGroupsFromNames(t *testing.T) {
+func TestInspectSchemaToolDoesNotInventMetricGroups(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -141,8 +141,8 @@ func TestDescribeDataToolDoesNotInventMetricGroupsFromNames(t *testing.T) {
 		t.Fatalf("insert rows: %v", err)
 	}
 
-	tool := &DescribeDataTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"revenue_metrics","sample_rows":0}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"revenue_metrics","sample_rows":0}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestDescribeDataToolDoesNotInventMetricGroupsFromNames(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolDoesNotInferTimeSemantics(t *testing.T) {
+func TestInspectSchemaToolDoesNotInferTimeSemantics(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -187,8 +187,8 @@ func TestDescribeDataToolDoesNotInferTimeSemantics(t *testing.T) {
 		t.Fatalf("insert rows: %v", err)
 	}
 
-	tool := &DescribeDataTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"spend","sample_rows":0}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"spend","sample_rows":0}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestDescribeDataToolDoesNotInferTimeSemantics(t *testing.T) {
 	}
 }
 
-func TestDescribeDataToolReturnsStructuredFailure(t *testing.T) {
+func TestInspectSchemaToolTableReturnsFailure(t *testing.T) {
 	t.Parallel()
 
 	ing := data.NewIngester(t.TempDir())
@@ -215,8 +215,8 @@ func TestDescribeDataToolReturnsStructuredFailure(t *testing.T) {
 		t.Fatalf("init db: %v", err)
 	}
 
-	tool := &DescribeDataTool{Ingester: ing}
-	result, err := tool.Execute(json.RawMessage(`{"table_name":"missing_table","sample_rows":0}`))
+	tool := &InspectSchemaTool{Ingester: ing}
+	result, err := tool.Execute(json.RawMessage(`{"view":"table","table_name":"missing_table","sample_rows":0}`))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -661,27 +661,43 @@ func TestFinalizeReportDoesNotGuessAnalyticalBlocksFromDigits(t *testing.T) {
 	}
 }
 
-func TestConfigureReportToolMergeAndReset(t *testing.T) {
+func TestManageReportBlocksToolRequiresBlockIDForBlockActions(t *testing.T) {
+	t.Parallel()
+
+	tool := &ManageReportBlocksTool{ReportState: &ReportState{}}
+	for _, args := range []string{
+		`{"action":"append"}`,
+		`{"action":"upsert"}`,
+		`{"action":"remove"}`,
+		`{"action":"move"}`,
+	} {
+		if _, err := tool.Execute(json.RawMessage(args)); err == nil || !strings.Contains(err.Error(), "block_id is required") {
+			t.Fatalf("expected explicit block_id requirement for %s, got %v", args, err)
+		}
+	}
+}
+
+func TestManageReportBlocksToolConfiguresLayout(t *testing.T) {
 	t.Parallel()
 
 	state := &ReportState{}
-	tool := &ConfigureReportTool{ReportState: state}
+	tool := &ManageReportBlocksTool{ReportState: state}
 
 	result, err := tool.Execute(json.RawMessage(`{
-		"action":"merge",
+		"action":"configure_layout",
 		"custom_css":".hero{color:red;}",
 		"body_class":"magazine"
 	}`))
 	if err != nil {
-		t.Fatalf("merge execute: %v", err)
+		t.Fatalf("configure_layout execute: %v", err)
 	}
 
 	var payload map[string]interface{}
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
-		t.Fatalf("expected report_configure_layout json payload: %v", err)
+		t.Fatalf("expected report_manage_blocks json payload: %v", err)
 	}
-	if payload["ok"] != true {
-		t.Fatalf("expected ok=true, got %#v", payload["ok"])
+	if payload["ok"] != true || payload["tool"] != "report_manage_blocks" || payload["action"] != "configure_layout" {
+		t.Fatalf("unexpected configure_layout payload: %#v", payload)
 	}
 	if state.Layout.BodyClass != "magazine" || state.Layout.CustomCSS != ".hero{color:red;}" {
 		t.Fatalf("unexpected layout after merge: %#v", state.Layout)
@@ -694,8 +710,8 @@ func TestConfigureReportToolMergeAndReset(t *testing.T) {
 		t.Fatal("expected strict contract error for unsupported field")
 	}
 
-	if _, err := tool.Execute(json.RawMessage(`{"action":"reset"}`)); err != nil {
-		t.Fatalf("reset execute: %v", err)
+	if _, err := tool.Execute(json.RawMessage(`{"action":"reset_layout"}`)); err != nil {
+		t.Fatalf("reset_layout execute: %v", err)
 	}
 	if state.Layout != (ReportLayout{}) {
 		t.Fatalf("expected empty layout after reset, got %#v", state.Layout)
@@ -703,17 +719,21 @@ func TestConfigureReportToolMergeAndReset(t *testing.T) {
 	if !state.NeedsFinalize {
 		t.Fatal("expected layout reset to require finalize")
 	}
+
+	if _, err := tool.Execute(json.RawMessage(`{"action":"reset_layout","custom_css":"x"}`)); err == nil {
+		t.Fatal("expected reset_layout to reject layout payload fields")
+	}
 }
 
-func TestConfigureReportToolRespectsExplicitPartialScope(t *testing.T) {
+func TestManageReportBlocksToolRespectsExplicitPartialScopeForLayout(t *testing.T) {
 	t.Parallel()
 
 	state := &ReportState{}
-	tool := &ConfigureReportTool{
+	tool := &ManageReportBlocksTool{
 		ReportState: state,
 		EditState:   &ReportEditState{ScopeKindValue: "partial_block", TargetBlockID: "b1"},
 	}
-	result, err := tool.Execute(json.RawMessage(`{"action":"merge","body_class":"wide"}`))
+	result, err := tool.Execute(json.RawMessage(`{"action":"configure_layout","body_class":"wide"}`))
 	if err != nil {
 		t.Fatalf("expected structured scope failure: %v", err)
 	}

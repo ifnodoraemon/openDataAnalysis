@@ -31,6 +31,9 @@ type ReportView struct {
 	// UnchangedBlocks lists blocks the model already saw at an earlier version,
 	// so a partial view stays honest about what it is not showing.
 	UnchangedBlocks []string
+	// LayoutHash captures whole-document header/layout metadata (title, author,
+	// CSS, body class) so layout-only changes invalidate dirty-block reuse.
+	LayoutHash string
 }
 
 // ReportViewSlice is one image of the view, aligned to a report block.

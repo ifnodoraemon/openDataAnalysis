@@ -10,8 +10,10 @@
     <!-- Feature Icon List -->
     <div class="rail-menu">
       <button
+        type="button"
         class="rail-btn"
         :class="{ active: isHistoryOpen }"
+        aria-label="历史对话列表"
         @click="$emit('toggle-history')"
         title="历史对话列表"
       >
@@ -20,7 +22,9 @@
       </button>
 
       <button
+        type="button"
         class="rail-btn"
+        aria-label="数据源管理"
         @click="$emit('open-data-sources')"
         title="数据源中心"
       >
@@ -30,7 +34,9 @@
       </button>
 
       <button
+        type="button"
         class="rail-btn"
+        aria-label="数据事实与用户补丁"
         @click="$emit('open-semantic')"
         title="数据事实与用户补丁"
       >
@@ -39,7 +45,10 @@
       </button>
 
       <button
+        type="button"
         class="rail-btn"
+        :class="{ active: isReportsOpen }"
+        aria-label="分析报告归档"
         @click="$emit('open-reports')"
         title="分析报告归档"
       >
@@ -48,7 +57,9 @@
       </button>
 
       <button
+        type="button"
         class="rail-btn"
+        aria-label="工作区配置"
         @click="$emit('open-workspace-settings')"
         title="工作区与团队权限设置"
       >
@@ -62,7 +73,13 @@
       <div class="user-avatar-box" :title="userName">
         <span>{{ userInitial }}</span>
       </div>
-      <button class="logout-icon-btn" @click="logout" title="退出登录">
+      <button
+        type="button"
+        class="logout-icon-btn"
+        aria-label="退出登录"
+        @click="logout"
+        title="退出登录"
+      >
         <span>🚪</span>
       </button>
     </div>
@@ -77,6 +94,7 @@ import { useDataSourceStore } from "../../stores/datasource.js";
 
 defineProps({
   isHistoryOpen: { type: Boolean, default: true },
+  isReportsOpen: { type: Boolean, default: false },
 });
 
 defineEmits([

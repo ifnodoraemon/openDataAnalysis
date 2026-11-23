@@ -30,6 +30,14 @@ type reportChartValidationError struct {
 	ChartID string
 	Title   string
 	Detail  string
+	// Field names the request field that failed validation, for example
+	// "chart_id", "width" or "sources[0]". Empty when the failure is not
+	// scoped to one field.
+	Field string
+	// MissingFields lists the required request fields that were absent.
+	MissingFields []string
+	// AllowedValues lists the accepted values of an enumerated Field.
+	AllowedValues []string
 }
 
 func (e reportChartValidationError) Error() string {
@@ -39,33 +47,74 @@ func (e reportChartValidationError) Error() string {
 	return e.Detail
 }
 
+// missingChartRequiredFields lists the required chart fields absent from a
+// request, using the same absence rule the validators apply.
+func missingChartRequiredFields(params createChartParams) []string {
+	var missing []string
+	if strings.TrimSpace(params.ChartID) == "" {
+		missing = append(missing, "chart_id")
+	}
+	if trimmed := strings.TrimSpace(string(params.Option)); trimmed == "" || trimmed == "null" {
+		missing = append(missing, "option")
+	}
+	return missing
+}
+
 func applyReportChartMutation(state *ReportState, editState *ReportEditState, params createChartParams) (reportChartMutationResult, error) {
 	if state == nil {
 		return reportChartMutationResult{}, fmt.Errorf("report state is not initialized")
 	}
 	if err := validateExactReportField("chart_id", params.ChartID, true); err != nil {
-		return reportChartMutationResult{}, reportChartValidationError{ChartID: params.ChartID, Title: params.Title, Detail: err.Error()}
+		return reportChartMutationResult{}, reportChartValidationError{
+			ChartID:       params.ChartID,
+			Title:         params.Title,
+			Detail:        err.Error(),
+			Field:         "chart_id",
+			MissingFields: missingChartRequiredFields(params),
+		}
 	}
 	for index, source := range params.Sources {
 		if err := validateEvidenceRefShape(source); err != nil {
-			return reportChartMutationResult{}, reportChartValidationError{ChartID: params.ChartID, Title: params.Title, Detail: fmt.Sprintf("sources[%d]: %v", index, err)}
+			return reportChartMutationResult{}, reportChartValidationError{
+				ChartID:       params.ChartID,
+				Title:         params.Title,
+				Detail:        fmt.Sprintf("sources[%d]: %v", index, err),
+				Field:         fmt.Sprintf("sources[%d]", index),
+				AllowedValues: chartEvidenceKinds,
+			}
 		}
 	}
-	for field, value := range map[string]string{"width": params.Width, "height": params.Height} {
-		if err := validateExactReportField(field, value, false); err != nil {
-			return reportChartMutationResult{}, reportChartValidationError{ChartID: params.ChartID, Title: params.Title, Detail: err.Error()}
+	for _, dimension := range []struct {
+		field string
+		value string
+	}{{"width", params.Width}, {"height", params.Height}} {
+		if err := validateExactReportField(dimension.field, dimension.value, false); err != nil {
+			return reportChartMutationResult{}, reportChartValidationError{
+				ChartID: params.ChartID,
+				Title:   params.Title,
+				Detail:  err.Error(),
+				Field:   dimension.field,
+			}
 		}
-		if value != "" && !chartDimensionRegexp.MatchString(value) {
-			return reportChartMutationResult{}, reportChartValidationError{ChartID: params.ChartID, Title: params.Title, Detail: fmt.Sprintf("%s must be a non-negative CSS length using px, %%, em, rem, vh, or vw", field)}
+		if dimension.value != "" && !chartDimensionRegexp.MatchString(dimension.value) {
+			return reportChartMutationResult{}, reportChartValidationError{
+				ChartID:       params.ChartID,
+				Title:         params.Title,
+				Detail:        fmt.Sprintf("%s must be a non-negative CSS length using px, %%, em, rem, vh, or vw", dimension.field),
+				Field:         dimension.field,
+				AllowedValues: chartDimensionUnits,
+			}
 		}
 	}
 
 	option, err := resolveChartOption(params)
 	if err != nil {
 		return reportChartMutationResult{}, reportChartValidationError{
-			ChartID: params.ChartID,
-			Title:   params.Title,
-			Detail:  err.Error(),
+			ChartID:       params.ChartID,
+			Title:         params.Title,
+			Detail:        err.Error(),
+			Field:         "option",
+			MissingFields: missingChartRequiredFields(params),
 		}
 	}
 	if editState != nil && !editState.ChartMutationAllowed(params.ChartID) {
@@ -74,6 +123,7 @@ func applyReportChartMutation(state *ReportState, editState *ReportEditState, pa
 
 	chart := ChartData{
 		ID:      params.ChartID,
+		Title:   params.Title,
 		Option:  option,
 		Width:   params.Width,
 		Height:  params.Height,

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -35,6 +37,7 @@ type FileService struct {
 	FileRepo      repository.FileRepository
 	ReportRepo    repository.ReportRepository
 	WorkspaceRepo repository.WorkspaceRepository
+	TxManager     repository.TxManager
 	TempDir       string
 }
 
@@ -144,11 +147,15 @@ func (s *FileService) MaterializeToTemp(ctx context.Context, sessionID, workspac
 		return "", nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tempPath := dest.Name()
-	defer dest.Close()
 
 	if _, err := io.Copy(dest, reader); err != nil {
-		os.Remove(tempPath)
+		_ = dest.Close()
+		_ = os.Remove(tempPath)
 		return "", nil, fmt.Errorf("failed to write temp file: %w", err)
+	}
+	if err := dest.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return "", nil, fmt.Errorf("failed to close temp file: %w", err)
 	}
 
 	return tempPath, file, nil
@@ -242,30 +249,14 @@ func (s *FileService) DeleteReportFile(ctx context.Context, fileID string, runID
 	return errors.Join(cleanupErrors...)
 }
 
-// replaceExistingReport removes the metadata rows of a report previously saved
-// for this run so the save is a replace rather than a duplicate-key failure.
-func (s *FileService) replaceExistingReport(ctx context.Context, runID, fileID string) error {
-	if s.ReportRepo != nil {
-		existing, err := s.ReportRepo.GetByRunID(ctx, runID)
-		if err != nil && !errors.Is(err, repository.ErrNotFound) {
-			return fmt.Errorf("failed to inspect the existing report for this task: %w", err)
-		}
-		if existing != nil {
-			if err := s.ReportRepo.Delete(ctx, existing.ID); err != nil {
-				return fmt.Errorf("failed to replace the existing report for this task: %w", err)
-			}
-		}
+func (s *FileService) withTx(ctx context.Context, fn func(repos repository.TxRepositories) error) error {
+	if s.TxManager != nil {
+		return s.TxManager.WithTx(ctx, fn)
 	}
-	if s.FileRepo != nil {
-		if _, err := s.FileRepo.GetByID(ctx, fileID); err == nil {
-			if err := s.FileRepo.Delete(ctx, fileID); err != nil {
-				return fmt.Errorf("failed to replace the existing report file for this task: %w", err)
-			}
-		} else if !errors.Is(err, repository.ErrNotFound) {
-			return fmt.Errorf("failed to inspect the existing report file: %w", err)
-		}
-	}
-	return nil
+	return fn(repository.TxRepositories{
+		Files:   s.FileRepo,
+		Reports: s.ReportRepo,
+	})
 }
 
 func (s *FileService) SaveReportHTML(ctx context.Context, in SaveReportInput) (*domain.File, error) {
@@ -287,17 +278,9 @@ func (s *FileService) SaveReportHTML(ctx context.Context, in SaveReportInput) (*
 
 	fileID := "rep_" + in.RunID
 	displayName := "report-" + in.RunID + ".html"
-
-	// Re-finalizing a run is idempotent: the artifact ids are derived from the
-	// run id, so a previous report for this run must be replaced rather than
-	// colliding with the reports.run_id unique constraint and the files primary
-	// key. The stored object is overwritten by the Put below.
-	if err := s.replaceExistingReport(ctx, in.RunID, fileID); err != nil {
-		return nil, err
-	}
-
 	body := []byte(in.HTML)
-	key := ReportHTMLKey(in.WorkspaceID, in.RunID)
+	key := fmt.Sprintf("workspaces/%s/runs/%s/report/report-%s.html", in.WorkspaceID, in.RunID, uuid.New().String()[:12])
+
 	obj, err := s.Storage.Put(ctx, storage.PutObjectRequest{
 		Key:         key,
 		Body:        bytes.NewReader(body),
@@ -333,25 +316,73 @@ func (s *FileService) SaveReportHTML(ctx context.Context, in SaveReportInput) (*
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	if err := s.FileRepo.Create(ctx, file); err != nil {
+
+	var oldKeys []string
+	if err := s.withTx(ctx, func(repos repository.TxRepositories) error {
+		if repos.Reports != nil {
+			existing, err := repos.Reports.GetByRunID(ctx, in.RunID)
+			if err != nil && !errors.Is(err, repository.ErrNotFound) {
+				return fmt.Errorf("failed to inspect the existing report for this task: %w", err)
+			}
+			if existing != nil {
+				if existing.HTMLStorageKey != "" {
+					oldKeys = append(oldKeys, existing.HTMLStorageKey)
+				}
+				if err := repos.Reports.Delete(ctx, existing.ID); err != nil {
+					return fmt.Errorf("failed to replace the existing report for this task: %w", err)
+				}
+			}
+		}
+		if repos.Files != nil {
+			existingFile, err := repos.Files.GetByID(ctx, fileID)
+			if err == nil && existingFile != nil {
+				if existingFile.StorageKey != "" {
+					oldKeys = append(oldKeys, existingFile.StorageKey)
+				}
+				if err := repos.Files.Delete(ctx, fileID); err != nil {
+					return fmt.Errorf("failed to replace the existing report file for this task: %w", err)
+				}
+			} else if err != nil && !errors.Is(err, repository.ErrNotFound) {
+				return fmt.Errorf("failed to inspect the existing report file: %w", err)
+			}
+		}
+
+		if err := repos.Files.Create(ctx, file); err != nil {
+			return err
+		}
+		if repos.Reports != nil {
+			report := &domain.Report{
+				ID:                  "report_" + in.RunID,
+				RunID:               in.RunID,
+				WorkspaceID:         in.WorkspaceID,
+				Title:               in.Snapshot.Title,
+				Author:              in.Snapshot.Author,
+				HTMLStorageProvider: obj.Provider,
+				HTMLBucket:          obj.Bucket,
+				HTMLStorageKey:      obj.Key,
+				SnapshotJSON:        string(snapshotJSON),
+				CreatedAt:           now,
+			}
+			if err := repos.Reports.Create(ctx, report); err != nil {
+				return fmt.Errorf("failed to save report metadata: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, errors.Join(err, s.Storage.Delete(ctx, obj.Key))
 	}
 
-	if s.ReportRepo != nil {
-		report := &domain.Report{
-			ID:                  "report_" + in.RunID,
-			RunID:               in.RunID,
-			WorkspaceID:         in.WorkspaceID,
-			Title:               in.Snapshot.Title,
-			Author:              in.Snapshot.Author,
-			HTMLStorageProvider: obj.Provider,
-			HTMLBucket:          obj.Bucket,
-			HTMLStorageKey:      obj.Key,
-			SnapshotJSON:        string(snapshotJSON),
-			CreatedAt:           now,
+	seen := make(map[string]struct{}, len(oldKeys))
+	for _, oldKey := range oldKeys {
+		if oldKey == "" || oldKey == obj.Key {
+			continue
 		}
-		if err := s.ReportRepo.Create(ctx, report); err != nil {
-			return nil, errors.Join(fmt.Errorf("failed to save report metadata: %w", err), s.Storage.Delete(ctx, obj.Key), s.FileRepo.Delete(ctx, file.ID))
+		if _, ok := seen[oldKey]; ok {
+			continue
+		}
+		seen[oldKey] = struct{}{}
+		if delErr := s.Storage.Delete(ctx, oldKey); delErr != nil {
+			log.Printf("delete superseded report object failed run_id=%s key=%s err=%v", in.RunID, oldKey, delErr)
 		}
 	}
 	return file, nil
@@ -382,6 +413,17 @@ func (s *FileService) OpenForDownload(ctx context.Context, userID, workspaceID, 
 }
 
 func (s *FileService) OpenStoredObject(ctx context.Context, userID, workspaceID, storageKey string) (io.ReadCloser, error) {
+	if strings.TrimSpace(workspaceID) == "" || strings.TrimSpace(workspaceID) != workspaceID {
+		return nil, fmt.Errorf("workspace_id must be a non-empty exact value")
+	}
+	if strings.TrimSpace(storageKey) == "" || strings.TrimSpace(storageKey) != storageKey || strings.Contains(storageKey, "\\") {
+		return nil, fmt.Errorf("storage_key must be a non-empty exact value")
+	}
+	cleanKey := path.Clean(strings.TrimPrefix(storageKey, "/"))
+	expectedPrefix := "workspaces/" + workspaceID + "/"
+	if storageKey != cleanKey || !strings.HasPrefix(cleanKey, expectedPrefix) || strings.Contains(cleanKey, "..") {
+		return nil, fmt.Errorf("storage key is outside current workspace")
+	}
 	ok, err := s.WorkspaceRepo.IsMember(ctx, workspaceID, userID)
 	if err != nil {
 		return nil, err

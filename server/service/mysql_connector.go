@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ifnodoraemon/openDataAnalysis/config"
 	"github.com/ifnodoraemon/openDataAnalysis/domain"
 )
 
@@ -137,13 +138,8 @@ func (c *MySQLConnector) Catalog(ctx context.Context, sourceID string) ([]Source
 
 func (c *MySQLConnector) Dialect() string { return "mysql" }
 
-func (c *MySQLConnector) QualifyObject(schema, name string) string {
-	qualifiedSchema, schemaErr := quoteMySQLIdentifier(schema)
-	qualifiedName, nameErr := quoteMySQLIdentifier(name)
-	if schemaErr != nil || nameErr != nil {
-		return schema + "." + name
-	}
-	return qualifiedSchema + "." + qualifiedName
+func (c *MySQLConnector) QualifyObject(schema, name string) (string, error) {
+	return qualifyUpstreamObject(schema, name, quoteMySQLIdentifier)
 }
 
 func (c *MySQLConnector) FetchLiveObjectMetadata(ctx context.Context, sourceID, authSecret string, object SourceObjectRef) (*LiveObjectMetadata, error) {
@@ -204,12 +200,19 @@ func normalizeMySQLConfigJSON(raw json.RawMessage, provided bool, existing *doma
 }
 
 func validateMySQLConfig(cfg MySQLSourceConfig) error {
+	return validateMySQLConfigForMode(cfg, config.Cfg.IsProduction())
+}
+
+func validateMySQLConfigForMode(cfg MySQLSourceConfig, production bool) error {
 	for _, item := range []struct{ field, value string }{
 		{"host", cfg.Host}, {"database_name", cfg.DatabaseName}, {"tls_mode", cfg.TLSMode}, {"username", cfg.Username},
 	} {
 		if err := validateExactConfigText(item.field, item.value); err != nil {
 			return err
 		}
+	}
+	if err := validateHostSafety(cfg.Host); err != nil {
+		return err
 	}
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return fmt.Errorf("port must be between 1 and 65535")
@@ -218,6 +221,9 @@ func validateMySQLConfig(cfg MySQLSourceConfig) error {
 	case "disabled", "preferred", "verify_identity", "skip_verify":
 	default:
 		return fmt.Errorf("unsupported tls_mode: %s", cfg.TLSMode)
+	}
+	if production && cfg.TLSMode != "verify_identity" {
+		return fmt.Errorf("tls_mode %q is not allowed in production deployment mode; use verify_identity", cfg.TLSMode)
 	}
 	return nil
 }
