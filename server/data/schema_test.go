@@ -404,3 +404,32 @@ func TestInspectReadOnlyQueryScanSafety(t *testing.T) {
 		})
 	}
 }
+
+func TestClickHouseQuotedIdentifierBoundary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"SELECT * FROM `analytics`.`one\\\\two`", "one\\two"},
+		{"SELECT * FROM `analytics`.`a\\`b`", "a`b"},
+		{"SELECT * FROM \"analytics\".\"a\\\"b\"", "a\"b"},
+		{"SELECT * FROM `analytics`.`a\\\\\\`b`", "a\\`b"},
+	} {
+		normalized, err := NormalizeReadOnlyQueryForDialect(tc.query, "clickhouse")
+		if err != nil {
+			t.Fatalf("normalize %q: %v", tc.query, err)
+		}
+		refs, err := ExtractQueryTableRefsForDialect(normalized, "clickhouse")
+		if err != nil || len(refs) != 1 || len(refs[0].Parts) != 2 || refs[0].Parts[0] != "analytics" || refs[0].Parts[1] != tc.want {
+			t.Fatalf("extract %q: refs=%v err=%v; want exact table name %q", tc.query, refs, err, tc.want)
+		}
+	}
+	// Unhandled escape forms cannot be compared safely against an allowlist.
+	if _, err := NormalizeReadOnlyQueryForDialect("SELECT * FROM `analytics`.`other\\x41`", "clickhouse"); err == nil {
+		t.Fatal("expected unsupported identifier escape to fail closed")
+	}
+	if _, err := NormalizeReadOnlyQueryForDialect("SELECT * FROM `analytics`.`a\\`b`; SELECT 1", "clickhouse"); err == nil {
+		t.Fatal("expected a second SQL statement to be rejected")
+	}
+}

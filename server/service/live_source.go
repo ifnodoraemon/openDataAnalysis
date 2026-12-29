@@ -651,15 +651,15 @@ func (s *SourceService) ExecuteSessionLiveQuery(ctx context.Context, call LiveQu
 	if maxRows < 2 || maxRows > liveMaxMaterializeProbeRows {
 		return nil, fmt.Errorf("max_rows must be between 2 and %d", liveMaxMaterializeProbeRows)
 	}
-	normalizedSQL, err := data.NormalizeReadOnlyQuery(call.SQL)
-	if err != nil {
-		return nil, err
-	}
 	source, bindings, err := s.requireLiveBindings(ctx, call.SessionID, call.WorkspaceID, call.SourceID)
 	if err != nil {
 		return nil, err
 	}
 	connector, err := s.resolveLiveConnector(source.SourceType)
+	if err != nil {
+		return nil, err
+	}
+	normalizedSQL, err := data.NormalizeReadOnlyQueryForDialect(call.SQL, connector.Dialect())
 	if err != nil {
 		return nil, err
 	}

@@ -335,6 +335,12 @@ func ExecuteQueryDetailedContext(parent context.Context, db *sql.DB, query strin
 }
 
 func normalizeReadOnlyQuery(query string) (string, error) {
+	return NormalizeReadOnlyQueryForDialect(query, "")
+}
+
+// NormalizeReadOnlyQueryForDialect validates single-statement SELECT/WITH
+// using the same dialect as the live table-reference parser.
+func NormalizeReadOnlyQueryForDialect(query, dialect string) (string, error) {
 	if strings.TrimSpace(query) == "" {
 		return "", fmt.Errorf("SQL cannot be empty")
 	}
@@ -342,7 +348,7 @@ func normalizeReadOnlyQuery(query string) (string, error) {
 		return "", fmt.Errorf("SQL must not contain leading or trailing whitespace")
 	}
 
-	tokens, err := tokenizeSQL(query, "")
+	tokens, err := tokenizeSQL(query, dialect)
 	if err != nil {
 		return "", err
 	}
@@ -475,7 +481,7 @@ func tokenizeSQL(query, dialect string) ([]sqlToken, error) {
 
 		// Double-quoted identifier
 		if ch == '"' {
-			ident, end, err := readQuotedIdentifier(query, i, '"', isMySQL)
+			ident, end, err := readQuotedIdentifier(query, i, '"', isMySQL, isClickHouse)
 			if err != nil {
 				return nil, err
 			}
@@ -486,7 +492,7 @@ func tokenizeSQL(query, dialect string) ([]sqlToken, error) {
 
 		// Backtick-quoted identifier
 		if ch == '`' {
-			ident, end, err := readQuotedIdentifier(query, i, '`', false)
+			ident, end, err := readQuotedIdentifier(query, i, '`', false, isClickHouse)
 			if err != nil {
 				return nil, err
 			}
@@ -638,10 +644,26 @@ func skipSingleQuotedString(query string, start int, allowBackslash bool) (int, 
 	return 0, fmt.Errorf("unterminated string literal")
 }
 
-func readQuotedIdentifier(query string, start int, quote byte, rejectBackslashQuote bool) (string, int, error) {
+func readQuotedIdentifier(query string, start int, quote byte, rejectBackslashQuote, clickHouseEscapes bool) (string, int, error) {
 	var b strings.Builder
 	for i := start + 1; i < len(query); i++ {
 		ch := query[i]
+		if clickHouseEscapes && ch == '\\' {
+			if i+1 >= len(query) {
+				return "", 0, fmt.Errorf("unterminated ClickHouse quoted identifier")
+			}
+			next := query[i+1]
+			// Our ClickHouse identifier renderer escapes backslash and
+			// the delimiter. Decode these exactly, and reject other
+			// escapes rather than compare an ambiguous object name to
+			// the live database allowlist.
+			if next != '\\' && next != quote {
+				return "", 0, fmt.Errorf("unsupported backslash escape in ClickHouse quoted identifier")
+			}
+			b.WriteByte(next)
+			i++
+			continue
+		}
 		if rejectBackslashQuote && ch == '\\' && i+1 < len(query) {
 			if query[i+1] == quote {
 				return "", 0, fmt.Errorf("ambiguous backslash escape inside double-quoted token")
