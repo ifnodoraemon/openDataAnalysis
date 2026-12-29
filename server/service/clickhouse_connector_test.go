@@ -73,10 +73,16 @@ func TestClickHouseConnectorNormalizeConfigAndProductionTLS(t *testing.T) {
 	if err != nil || q3 != "`hive`.`sales`.`orders`" {
 		t.Fatalf("unexpected 3-part qualification: %q err=%v", q3, err)
 	}
+}
 
-	// Ensure config.Cfg check in validateClickHouseConfig works cleanly in production mode too.
+// This test temporarily changes process-global configuration read by the
+// other datasource connectors. Keep it serial, like the MySQL/Postgres
+// production-mode tests, while the pure tests above remain parallel.
+func TestClickHouseConnectorProductionModeUsesGlobalConfig(t *testing.T) {
+	secret := "12345678901234567890123456789012"
+	connector := NewClickHouseConnector(&SourceService{})
 	prevCfg := config.Cfg
-	defer func() { config.Cfg = prevCfg }()
+	t.Cleanup(func() { config.Cfg = prevCfg })
 	config.Cfg = &config.Config{DeploymentMode: "production"}
 	if _, err := connector.NormalizeConfig(context.Background(), SourceConfigRequest{
 		ConfigProvided:     true,

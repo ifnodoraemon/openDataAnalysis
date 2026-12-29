@@ -63,11 +63,18 @@ func (s *SourceService) newClickHouseHTTPClient(cfg ClickHouseSourceConfig, time
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	// ClickHouse credentials are custom headers, which net/http does not
+	// automatically suppress on cross-host redirects. Bind each request to
+	// the configured endpoint instead of forwarding credentials or SQL.
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if s != nil && s.clickHouseTransport != nil {
-		return &http.Client{
-			Transport: s.clickHouseTransport,
-			Timeout:   timeout,
-		}
+		client.Transport = s.clickHouseTransport
+		return client
 	}
 	transport := &http.Transport{
 		DialContext:         newSafeDialContext(10*time.Second, configuredSourceAllowedCIDRs()),
@@ -82,10 +89,8 @@ func (s *SourceService) newClickHouseHTTPClient(cfg ClickHouseSourceConfig, time
 			InsecureSkipVerify: cfg.TLSMode == "skip_verify",
 		}
 	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-	}
+	client.Transport = transport
+	return client
 }
 
 func (s *SourceService) execClickHouseJSONCompact(ctx context.Context, cfg ClickHouseSourceConfig, password, query string, timeoutSeconds int) (*clickHouseJSONCompactResponse, error) {
@@ -411,7 +416,10 @@ func quoteClickHouseIdentifier(name string) (string, error) {
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("ClickHouse identifier contains NUL byte")
 	}
-	return "`" + strings.ReplaceAll(name, "`", "``") + "`", nil
+	// ClickHouse quoted identifiers use backslash escape sequences. Escape
+	// the original backslashes before escaping the delimiter.
+	escaped := strings.NewReplacer("\\", "\\\\", "`", "\\`").Replace(name)
+	return "`" + escaped + "`", nil
 }
 
 func quoteClickHouseStringLiteral(val string) string {
